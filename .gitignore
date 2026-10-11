@@ -1,0 +1,12 @@
+# Your house's data and settings stay local: ecobee downloads (data/),
+# config.toml and the fitted model.
+data/
+*.csv
+config.toml
+model.json
+forecast.json
+
+__pycache__/
+.venv/
+.vscode/
+.DS_Store

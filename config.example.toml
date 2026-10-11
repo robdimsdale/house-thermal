@@ -1,0 +1,89 @@
+# Settings for one house. Copy to config.toml and edit; config.toml is
+# git-ignored, so your dates and setpoints stay out of the repo.
+# Temperatures are °F, as in ecobee's report.
+
+# The directory of ecobee downloads the analysis reads, merged in memory, and
+# where model.py writes the fitted model that hindsight.py and predict.py use.
+reports = "data"
+model = "model.json"
+
+# When the windows may be open. Outside these hours the analysis treats them as
+# closed, and the thermostat is on its night setpoints.
+day_start = "06:00"
+day_end = "18:00"
+# Nobody opens or closes the windows from bedtime until day_start: plans can
+# leave them open overnight, but not close them then.
+bedtime = "22:00"
+
+# During the day, the analysis takes System Setting "off" to mean the windows
+# are open (turn the system off when you open them), and otherwise closed; at
+# night, closed. Where that's wrong, or the report is, say what the house was
+# doing under [[overrides]] (they go at the end of this file, after the tables).
+# From this date on, "off" means open at night too: set it when you start
+# opening the windows in the evening. Nights away with the system off then need
+# windows = "closed" overrides. The model needs 6 hours of windows open at night
+# before plans keep them open after day_end.
+# off_means_open_at_night_from = "2024-06-01"
+
+[setpoints]
+# The range you're comfortable in during the day: the thermostat holds it
+# while the windows are closed, and hindsight.py and predict.py close open
+# windows when the house leaves it.
+day_cool = 75
+day_heat = 68
+# The thermostat's night schedule, from day_end to day_start.
+night_cool = 72
+night_heat = 66
+
+[columns]
+# The report's runtime columns, in seconds per 5-minute row. The model has one
+# heating and one cooling term, so name the stage that does most of the work.
+heat = "Heat Stage 1 (sec)"
+cool = "Cool Stage 1 (sec)"
+fan = "Fan (sec)"
+
+[preferences]
+# How many HVAC minutes a day you'd spend to have the windows open longer: the
+# trade between comfort (fresh air) and cost. Window plans within this many
+# minutes of the cheapest count as equally good, and the one with the windows
+# open longest wins. 0 always picks the cheapest.
+open_windows_worth = 10
+# How close, in minutes, your real opening and closing times must be to the
+# best plan's for hindsight.py to call them aligned rather than early or late.
+aligned_within = 15
+
+[comfort]
+# For predict.py --sweep, which weighs closing the windows earlier or later.
+# The house's temperature is counted in bands with these edges, °F: the time it
+# spends between each pair, and below the first and above the last. They must
+# include day_heat and day_cool. By default, 4 and 2°F below day_heat, and 2, 5
+# and 8°F above day_cool.
+# bands = [64, 66, 68, 75, 77, 80, 83]
+# Too warm, or too cool, for any length of time: closing times that take the
+# house past either are left out of the shortlist (still shown with --sweep all).
+# max_indoor = 82
+# min_indoor = 62
+
+# Stretches where you say what the house was doing, over what the report
+# implies. start and end are dates or local times ("2024-08-14 15:30"); a range
+# of dates includes its last day, and times are [start, end). Each says either
+# or both of:
+#   windows = "open" or "closed", at any hour, whatever the System Setting.
+#     This is the only way to say the windows were open at night; with 6 hours
+#     or more of those, the model fits open windows at night too.
+#   hvac = "off": nothing ran although the thermostat called for it and
+#     reported the runtime (e.g. a dead blower). The model takes the runtime as
+#     0, so the house's drift is fitted, not counted as heating or cooling.
+# hindsight.py leaves out days an override covers, unless it says only
+# windows = "open" (at night, if the model covers that). The model has no heating or
+# cooling with the windows open, so don't say windows = "open" while it ran.
+[[overrides]]
+start = "2024-07-01"
+end = "2024-07-07"
+windows = "closed"  # away, system off
+
+# [[overrides]]
+# start = "2024-08-14 00:00"
+# end = "2024-08-16 12:00"
+# windows = "open"  # blower motor failed; windows open day and night
+# hvac = "off"
