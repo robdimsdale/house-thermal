@@ -6,6 +6,15 @@
 # where model.py writes the fitted model that hindsight.py and predict.py use.
 reports = "data"
 model = "model.json"
+# Historical weather files (see README, Weather).
+weather = "weather"
+
+# Weather sources (in the weather files) for the model, in place of ecobee's
+# outdoor temperature, and for sun and wind terms. Leave out for neither.
+# [sources]
+# outdoor = "best_match"
+# solar = "best_match"
+# wind = "best_match"
 
 # When the windows may be open. Outside these hours the analysis treats them as
 # closed, and the thermostat is on its night setpoints.

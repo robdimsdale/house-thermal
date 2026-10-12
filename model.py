@@ -39,6 +39,9 @@ LABELS = {
     "gain": "gain",
     "beta_humidity": "β_humidity·humidity",
     "k_mass": "k_mass·(T_mass − T_in)",
+    "solar_am": "sun_am·irradiance before noon",
+    "solar_pm": "sun_pm·irradiance after noon",
+    "wind_vent": "wind·speed·(T_out − T_in)",
 }
 # Days to show the gains on, when they vary through the year.
 SEASON_DAYS = [("Jun 21", datetime(2001, 6, 21)), ("Sep 21", datetime(2001, 9, 21)),
@@ -48,8 +51,8 @@ SEASON_DAYS = [("Jun 21", datetime(2001, 6, 21)), ("Sep 21", datetime(2001, 9, 2
 def parse_args():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("reports", nargs="?", help="Downloads directory or file (default: reports in config.toml)")
-    p.add_argument("--form", choices=thermal.FORMS, default=thermal.DEFAULT_FORM,
-                   help=f"The model's terms (default: {thermal.DEFAULT_FORM})")
+    p.add_argument("--form", choices=thermal.FORMS, default=thermal.default_form(),
+                   help=f"The model's terms (default: {thermal.default_form()}, from config.toml's [sources])")
     return p.parse_args()
 
 
@@ -131,6 +134,12 @@ def print_model(model, rows):
                     f"{clock(time(h))} {gain_at(r, h, day) * 12:+.2f}" for h in hours))
         if "beta_humidity" in r:
             print(f"    Humidity: {r['beta_humidity'] * 12 * humidity:+.2f} at {humidity:.0f}%RH")
+        if "solar_am" in r:
+            print(f"    Sun: {r['solar_am'] * 12:+.2f} before noon, {r['solar_pm'] * 12:+.2f} after, per kW/m² "
+                  f"(clear midday about 0.9)")
+        if "wind_vent" in r:
+            print(f"    Wind: {r['wind_vent'] * 12:+.4f} per mph per °F of outdoor − indoor "
+                  f"({r['wind_vent'] * 1200:+.1f} at 10 mph and 10°F)")
         if "k_mass" in r:
             print(f"    Thermal mass: {r['k_mass'] * 12:+.3f} per °F of mass − indoor ({r['k_mass'] * 120:+.1f} at 10°F); "
                   f"the mass follows the indoor temperature with a {thermal.MASS_TAU}-hour time constant")

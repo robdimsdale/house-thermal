@@ -2,7 +2,8 @@
 5-minute steps with the windows open for part of the day, and find the plan
 with the least HVAC runtime.
 
-A step is a dict with dt, outdoor and humidity (report rows are). Whenever the
+A step is a dict with dt, outdoor and humidity, and solar and wind where the
+model has terms for them (report rows are). Whenever the
 windows are closed, the thermostat holds the day setpoints during the day and
 the night setpoints overnight, heating or cooling at full output.
 
@@ -62,16 +63,16 @@ def in_open_range(model, t, o):
     return lo <= o - t <= hi
 
 
-def harmless(model, t, o, humidity=None, dt=None):
+def harmless(model, t, o, humidity=None, dt=None, solar=None, wind=None):
     """Whether the windows can be open for the 5 minutes from dt, with the house
-    at t and the outdoors at o: the model has seen the windows open in such
-    conditions, and its next step with them open doesn't take the house
-    further out of the comfort range."""
+    at t and the outdoors at o (and the sun and wind at solar, wind): the model
+    has seen the windows open in such conditions, and its next step with them
+    open doesn't take the house further out of the comfort range."""
     if dt is not None and not thermal.covers(model, "open", dt):
         return False
     if not in_open_range(model, t, o):
         return False
-    nxt = t + thermal.step(model["open"], t, o, 0.0, 0.0, humidity, dt)
+    nxt = t + thermal.step(model["open"], t, o, 0.0, 0.0, humidity, dt, solar=solar, wind=wind)
     return not ((nxt > CONFIG.day_cool and nxt > t) or (nxt < CONFIG.day_heat and nxt < t))
 
 
@@ -108,20 +109,22 @@ def simulate(model, steps, indoor, wants_open, humidity=None, rules=True, trace=
         rh = s["humidity"] if s["humidity"] is not None else humidity
         i = wants_open(k)
         is_open = i is not None and i not in closed_early
-        if rules and is_open and not harmless(model, t, o, rh, s["dt"]):
+        sw, w = s.get("solar"), s.get("wind")
+        if rules and is_open and not harmless(model, t, o, rh, s["dt"], sw, w):
             if k > 0 and not can_change(s["dt"]):
                 return math.inf, closed_early
             closed_early[i], is_open = k, False
         if is_open:
             if trace is not None:
                 trace.append((t, True, 0.0, 0.0, m))
-            t, m = t + thermal.step(model["open"], t, o, 0.0, 0.0, rh, s["dt"], m), thermal.mass_step(m, t)
+            t, m = t + thermal.step(model["open"], t, o, 0.0, 0.0, rh, s["dt"], m, sw, w), thermal.mass_step(m, t)
             continue
         heat_set, cool_set = setpoints(s["dt"])
         heat_s, cool_s = (300.0, 0.0) if t < heat_set else (0.0, 300.0) if t > cool_set else (0.0, 0.0)
         if trace is not None:
             trace.append((t, False, heat_s, cool_s, m))
-        t, m = t + thermal.step(model["closed"], t, o, heat_s, cool_s, rh, s["dt"], m), thermal.mass_step(m, t)
+        t, m = (t + thermal.step(model["closed"], t, o, heat_s, cool_s, rh, s["dt"], m, sw, w),
+                thermal.mass_step(m, t))
         hvac += heat_s + cool_s
     if trace is not None:
         trace.append((t, False, 0.0, 0.0, m))

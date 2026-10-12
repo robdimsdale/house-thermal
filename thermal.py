@@ -53,7 +53,7 @@ import math
 import numpy as np
 from numpy.linalg import lstsq
 
-from common import is_daytime
+from common import CONFIG, is_daytime
 
 HOURS = [f"gain_h{h:02d}" for h in range(24)]
 COS_HOURS = [f"gaincos_h{h:02d}" for h in range(24)]
@@ -65,22 +65,27 @@ def year_angle(dt):
     return 2 * math.pi * (dt.timetuple().tm_yday - 172) / 365.25
 
 TERMS = {
-    "alpha": lambda i, o, h, c, rh, dt: o - i,
-    "alpha_day": lambda i, o, h, c, rh, dt: o - i if is_daytime(dt) else 0.0,
-    "alpha_night": lambda i, o, h, c, rh, dt: 0.0 if is_daytime(dt) else o - i,
-    "alpha_outdoor": lambda i, o, h, c, rh, dt: (o - i) * o,
-    "beta_heat": lambda i, o, h, c, rh, dt: h,
-    "beta_cool": lambda i, o, h, c, rh, dt: c,
-    "gamma_cool": lambda i, o, h, c, rh, dt: c * o,
-    "gain": lambda i, o, h, c, rh, dt: 1.0,
-    **{name: (lambda i, o, h, c, rh, dt, hour=hour: float(dt.hour == hour)) for hour, name in enumerate(HOURS)},
-    **{name: (lambda i, o, h, c, rh, dt, hour=hour: math.cos(year_angle(dt)) if dt.hour == hour else 0.0)
+    "alpha": lambda i, o, h, c, rh, dt, sw=0.0, w=0.0: o - i,
+    "alpha_day": lambda i, o, h, c, rh, dt, sw=0.0, w=0.0: o - i if is_daytime(dt) else 0.0,
+    "alpha_night": lambda i, o, h, c, rh, dt, sw=0.0, w=0.0: 0.0 if is_daytime(dt) else o - i,
+    "alpha_outdoor": lambda i, o, h, c, rh, dt, sw=0.0, w=0.0: (o - i) * o,
+    "beta_heat": lambda i, o, h, c, rh, dt, sw=0.0, w=0.0: h,
+    "beta_cool": lambda i, o, h, c, rh, dt, sw=0.0, w=0.0: c,
+    "gamma_cool": lambda i, o, h, c, rh, dt, sw=0.0, w=0.0: c * o,
+    "gain": lambda i, o, h, c, rh, dt, sw=0.0, w=0.0: 1.0,
+    **{name: (lambda i, o, h, c, rh, dt, sw=0.0, w=0.0, hour=hour: float(dt.hour == hour)) for hour, name in enumerate(HOURS)},
+    **{name: (lambda i, o, h, c, rh, dt, sw=0.0, w=0.0, hour=hour: math.cos(year_angle(dt)) if dt.hour == hour else 0.0)
        for hour, name in enumerate(COS_HOURS)},
-    **{name: (lambda i, o, h, c, rh, dt, hour=hour: math.sin(year_angle(dt)) if dt.hour == hour else 0.0)
+    **{name: (lambda i, o, h, c, rh, dt, sw=0.0, w=0.0, hour=hour: math.sin(year_angle(dt)) if dt.hour == hour else 0.0)
        for hour, name in enumerate(SIN_HOURS)},
-    "gain_night": lambda i, o, h, c, rh, dt: 0.0 if is_daytime(dt) else 1.0,
-    "beta_humidity": lambda i, o, h, c, rh, dt: rh,
+    "gain_night": lambda i, o, h, c, rh, dt, sw=0.0, w=0.0: 0.0 if is_daytime(dt) else 1.0,
+    "beta_humidity": lambda i, o, h, c, rh, dt, sw=0.0, w=0.0: rh,
+    "solar_am": lambda i, o, h, c, rh, dt, sw=0.0, w=0.0: sw if dt.hour < 12 else 0.0,
+    "solar_pm": lambda i, o, h, c, rh, dt, sw=0.0, w=0.0: sw if dt.hour >= 12 else 0.0,
+    "wind_vent": lambda i, o, h, c, rh, dt, sw=0.0, w=0.0: w * (o - i),
 }
+SOLAR_TERMS = {"solar_am", "solar_pm"}
+WIND_TERMS = {"wind_vent"}
 HOURLY_GAINS = set(HOURS + COS_HOURS + SIN_HOURS)
 MASS_TAU = 12  # hours: validate.horizon did best with 6 to 12 on the data it was built on
 
@@ -96,7 +101,25 @@ FORMS = {
     "seasonal": ["alpha_day", "alpha_night", "beta_heat", "beta_cool", "gamma_cool"] + HOURS + COS_HOURS + SIN_HOURS,
 }
 FORMS["seasonal+mass"] = FORMS["seasonal"] + ["k_mass"]
-DEFAULT_FORM = "seasonal+mass"  # validate.horizon: the best of these on the data it was built on
+FORMS["seasonal+mass+sun"] = FORMS["seasonal+mass"] + ["solar_am", "solar_pm"]
+FORMS["seasonal+mass+wind"] = FORMS["seasonal+mass"] + ["wind_vent"]
+FORMS["seasonal+mass+sun+wind"] = FORMS["seasonal+mass"] + ["solar_am", "solar_pm", "wind_vent"]
+DEFAULT_FORM = "seasonal+mass"  # validate.horizon: the best of these on the data it was built on, without weather files
+
+
+def default_form():
+    """The default form for the weather sources config.toml names: DEFAULT_FORM
+    with sun and wind terms where there's a source for them (rooms.py: the
+    best of these with them)."""
+    return DEFAULT_FORM + ("+sun" if CONFIG.solar_source else "") + ("+wind" if CONFIG.wind_source else "")
+
+
+def needs(form):
+    """The row fields a form's terms need besides the report's: solar, wind."""
+    terms = set(FORMS[form])
+    return ({"solar"} if terms & SOLAR_TERMS else set()) | ({"wind"} if terms & WIND_TERMS else set())
+
+
 REGIMES = ("open", "closed")
 HVAC_TERMS = {"beta_heat", "beta_cool", "gamma_cool"}
 MIN_OPEN_NIGHT = 72  # 5-minute intervals (6 hours) of windows open at night before the fit uses them
@@ -112,16 +135,19 @@ def regime_terms(form, regime):
     return terms + ["gain_night"] if any(t in HOURLY_GAINS for t in terms) else terms
 
 
-def features(terms, indoor, outdoor, heat_sec, cool_sec, humidity, dt, mass=None):
+def features(terms, indoor, outdoor, heat_sec, cool_sec, humidity, dt, mass=None, solar=None, wind=None):
     """The terms' features for one interval starting at dt, or None if one
-    needs humidity and there is none. With gain_night among the terms, the
-    hourly gains are 0 by night. k_mass's is mass − indoor (0 without a mass)."""
-    if humidity is None and "beta_humidity" in terms:
+    needs humidity, solar (irradiance, W/m²) or wind (mph) and there is none.
+    With gain_night among the terms, the hourly gains are 0 by night. k_mass's
+    is mass − indoor (0 without a mass)."""
+    if ((humidity is None and "beta_humidity" in terms) or (solar is None and SOLAR_TERMS & set(terms))
+            or (wind is None and WIND_TERMS & set(terms))):
         return None
+    sw, w = (solar or 0.0) / 1000, wind or 0.0
     night_gain = "gain_night" in terms and not is_daytime(dt)
     return [(0.0 if mass is None else mass - indoor) if t == "k_mass"
             else 0.0 if night_gain and t in HOURLY_GAINS
-            else TERMS[t](indoor, outdoor, heat_sec, cool_sec, humidity, dt)
+            else TERMS[t](indoor, outdoor, heat_sec, cool_sec, humidity, dt, sw, w)
             for t in terms]
 
 
@@ -164,6 +190,7 @@ def _compile(c):
     beta_heat, beta_cool, gamma_cool, gain, beta_humidity, k_mass = (
         g("beta_heat"), g("beta_cool"), g("gamma_cool"), g("gain"), g("beta_humidity"), g("k_mass"))
     gain_night = c.get("gain_night")
+    solar_am, solar_pm, wind_vent = g("solar_am"), g("solar_pm"), g("wind_vent")
     hourly = [g(name) for name in HOURS]
     hourly_cos = [g(name) for name in COS_HOURS]
     hourly_sin = [g(name) for name in SIN_HOURS]
@@ -171,9 +198,11 @@ def _compile(c):
     fitted = [c[name] for name in HOURS if name in c]
     mean_hourly = sum(fitted) / len(fitted) if fitted else 0.0
 
-    def f(i, o, h, cs, rh, dt, m):
+    def f(i, o, h, cs, rh, dt, m, sw, w):
         day = dt is None or is_daytime(dt)
-        v = (alpha + (alpha_day if day else alpha_night) + alpha_outdoor * o) * (o - i)
+        v = (alpha + (alpha_day if day else alpha_night) + alpha_outdoor * o + wind_vent * w) * (o - i)
+        if sw:
+            v += (solar_am if dt is None or dt.hour < 12 else solar_pm) * sw
         v += beta_heat * h + beta_cool * cs + gamma_cool * cs * o + gain
         if dt is None:
             v += mean_hourly
@@ -192,15 +221,16 @@ def _compile(c):
     return f
 
 
-def step(coeffs, indoor, outdoor, heat_sec, cool_sec, humidity=None, dt=None, mass=None):
+def step(coeffs, indoor, outdoor, heat_sec, cool_sec, humidity=None, dt=None, mass=None, solar=None, wind=None):
     """The change in indoor temperature over one 5-minute interval starting at
     dt, from one regime's coefficients, with the thermal mass at `mass`
-    (without one, as if it were at indoor). Without dt, it's a daytime
-    interval with the average of the hourly gains over the day and the year."""
+    (without one, as if it were at indoor), irradiance `solar` (W/m²) and
+    wind (mph), each none if None. Without dt, it's a daytime interval with
+    the average of the hourly gains over the day and the year."""
     entry = _compiled.get(id(coeffs))
     if entry is None or entry[0] is not coeffs:
         entry = _compiled[id(coeffs)] = (coeffs, _compile(coeffs))
-    return entry[1](indoor, outdoor, heat_sec, cool_sec, humidity, dt, mass)
+    return entry[1](indoor, outdoor, heat_sec, cool_sec, humidity, dt, mass, (solar or 0.0) / 1000, wind or 0.0)
 
 
 def intervals(rows):
@@ -209,13 +239,14 @@ def intervals(rows):
             if 250 <= (r1["dt"] - r0["dt"]).total_seconds() <= 350]
 
 
-def runs(rows, need_humidity=False):
+def runs(rows, need_humidity=False, need=()):
     """For each row, how many consecutive 5-minute steps follow it (with
-    humidity present at each, if need_humidity)."""
+    humidity present at each, if need_humidity, and each field in need)."""
     run = [0] * len(rows)
     for i in range(len(rows) - 2, -1, -1):
         gap = (rows[i + 1]["dt"] - rows[i]["dt"]).total_seconds()
-        if 250 <= gap <= 350 and (rows[i]["humidity"] is not None or not need_humidity):
+        if (250 <= gap <= 350 and (rows[i]["humidity"] is not None or not need_humidity)
+                and all(rows[i].get(f) is not None for f in need)):
             run[i] = run[i + 1] + 1
     return run
 
@@ -227,7 +258,7 @@ def fit_regime(pairs, terms, mass):
     X, y = [], []
     for r0, r1 in pairs:
         f = features(terms, r0["indoor"], r0["outdoor"], r0["heat_sec"], r0["cool_sec"], r0["humidity"], r0["dt"],
-                     mass[id(r0)])
+                     mass[id(r0)], r0.get("solar"), r0.get("wind"))
         if f is not None:
             X.append(f)
             y.append(r1["indoor"] - r0["indoor"])

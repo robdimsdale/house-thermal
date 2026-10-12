@@ -21,13 +21,14 @@ NO_VALUE = -5002  # ecobee's "no value", in a few columns; treated as missing
 
 # Every setting Config reads: top-level keys, and each table's keys.
 KNOWN = {
-    "reports": None, "model": None, "day_start": None, "day_end": None, "bedtime": None,
+    "reports": None, "model": None, "weather": None, "day_start": None, "day_end": None, "bedtime": None,
     "off_means_open_at_night_from": None,
     "overrides": {"start", "end", "windows", "hvac"},
     "setpoints": {"day_cool", "day_heat", "night_cool", "night_heat"},
     "columns": {"heat", "cool", "fan"},
     "preferences": {"open_windows_worth", "aligned_within"},
     "comfort": {"bands", "max_indoor", "min_indoor"},
+    "sources": {"outdoor", "solar", "wind"},
 }
 
 
@@ -88,6 +89,11 @@ class Config:
     def __init__(self, c):
         self.reports = HERE / c.get("reports", "data")
         self.model = HERE / c.get("model", "model.json")
+        self.weather = HERE / c.get("weather", "weather")
+        src = c.get("sources", {})
+        self.outdoor_source = src.get("outdoor")
+        self.solar_source = src.get("solar")
+        self.wind_source = src.get("wind")
         self.day_start = time.fromisoformat(c.get("day_start", "06:00"))
         self.day_end = time.fromisoformat(c.get("day_end", "18:00"))
         self.bedtime = time.fromisoformat(c.get("bedtime", "22:00"))
@@ -226,6 +232,24 @@ def overridden(dt):
 
 OUTDOOR_FILL = timedelta(hours=3)  # longest gap in outdoor temperature to interpolate across
 
+# The temperature sensors in the report, by the name used here: each one's
+# columns, under the names it has had (if renamed in the ecobee app).
+ROOMS = {
+    "Thermostat": ["Thermostat Temperature (F)"],
+    "Bedroom": ["Bedroom (F)"],
+    "Office": ["Office (F)", "Study (F)"],
+    "Kitchen": ["Kitchen (F)"],
+    "Living room": ["Living Room (F)"],
+}
+
+
+def room_temps(raw):
+    """Each of ROOMS' temperatures in a report row, None where it's missing."""
+    out = {}
+    for room, cols in ROOMS.items():
+        out[room] = next((v for v in (num(raw.get(c)) for c in cols) if v is not None), None)
+    return out
+
 
 def fill_outdoor(rows):
     """Fill gaps in outdoor temperature of up to OUTDOOR_FILL by interpolating
@@ -245,9 +269,10 @@ def fill_outdoor(rows):
             rows[k]["outdoor"] = a["outdoor"] + f * (b["outdoor"] - a["outdoor"])
 
 
-def load_rows(path=None):
+def load_rows(path=None, sources=True):
     """The report's rows parsed for the model, in the report's order: dicts of dt,
-    indoor (Current Temp plus DM Offset), dm_offset, outdoor, heat_sec, cool_sec, fan_sec, humidity, the set temps and
+    indoor (Current Temp plus DM Offset), dm_offset, rooms (room_temps), outdoor
+    (or the [sources] outdoor's), solar, wind (add_weather), heat_sec, cool_sec, fan_sec, humidity, the set temps and
     system columns, window, windows_override, hvac_off and overridden. Where an
     override says hvac "off" the runtimes are 0: the thermostat reported them,
     but nothing ran. windows_override is what an override says of the windows
@@ -255,7 +280,8 @@ def load_rows(path=None):
     the row. Gaps in outdoor
     temperature up to OUTDOOR_FILL are interpolated (fill_outdoor); rows still
     without indoor or outdoor temperature are left out. Runtimes default to 0
-    and humidity to None."""
+    and humidity to None. With sources False, the [sources] are left out:
+    ecobee's outdoor temperature, and no solar or wind."""
     rows = []
     for raw in load_report(path):
         dt = row_time(raw)
@@ -275,11 +301,14 @@ def load_rows(path=None):
             "dt": dt,
             "indoor": indoor,
             "dm_offset": dm_offset,
+            "rooms": room_temps(raw),
             "outdoor": num(raw.get("Outdoor Temp (F)")),
             "heat_sec": 0.0 if off else num(raw.get(CONFIG.heat_col)) or 0.0,
             "cool_sec": 0.0 if off else num(raw.get(CONFIG.cool_col)) or 0.0,
             "fan_sec": 0.0 if off else num(raw.get(CONFIG.fan_col)) or 0.0,
             "humidity": num(raw.get("Current Humidity (%RH)")),
+            "solar": None,
+            "wind": None,
             "cool_set": num(raw.get("Cool Set Temp (F)")),
             "heat_set": num(raw.get("Heat Set Temp (F)")),
             "system_setting": system_setting,
@@ -291,4 +320,31 @@ def load_rows(path=None):
             "overridden": windows is not None or off,
         })
     fill_outdoor(rows)
+    if sources:
+        add_weather(rows)
     return [r for r in rows if r["outdoor"] is not None]
+
+
+def add_weather(rows):
+    """With [sources] in the config, the outdoor temperature, solar
+    (irradiance, W/m²) and wind (mph) from those weather sources (weather.py)
+    in place of ecobee's outdoor temperature and None. A row without the
+    outdoor source's temperature has none, and is left out."""
+    names = {CONFIG.outdoor_source, CONFIG.solar_source, CONFIG.wind_source} - {None}
+    if not names:
+        return
+    import weather  # it imports this module
+    sources = weather.load()
+    if names - set(sources):
+        sys.exit(f"config.toml [sources]: no weather source {', '.join(sorted(names - set(sources)))} in "
+                 f"{CONFIG.weather}; there are {', '.join(sorted(sources)) or 'none'}")
+    weather.attach(rows, {n: sources[n] for n in names})
+    for r in rows:
+        w = r.pop("weather")
+        r["ecobee_outdoor"] = r["outdoor"]
+        if CONFIG.outdoor_source:
+            r["outdoor"] = w[CONFIG.outdoor_source].get("temp")
+        if CONFIG.solar_source:
+            r["solar"] = w[CONFIG.solar_source].get("solar")
+        if CONFIG.wind_source:
+            r["wind"] = w[CONFIG.wind_source].get("wind")

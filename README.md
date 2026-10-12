@@ -36,6 +36,46 @@ python -m validate.reports   # what's there: coverage, gaps, overlaps that disag
 
 `data/` and every `*.csv` are git-ignored.
 
+### Weather
+
+`rooms.py` can also read historical weather from `weather/` (`weather` in the
+config), for another outdoor temperature than ecobee's and for sun and wind
+(`weather.py` has the formats). Each file gives one or more sources. Spanning
+the reports, with the house's latitude and longitude:
+
+```bash
+LL="latitude=<lat>&longitude=<lon>"
+V="temperature_2m,relative_humidity_2m,dew_point_2m,shortwave_radiation,cloud_cover,wind_speed_10m,wind_direction_10m"
+U="timeformat=unixtime&timezone=GMT&temperature_unit=fahrenheit&wind_speed_unit=mph"
+D="start_date=YYYY-MM-DD&end_date=YYYY-MM-DD"
+# Reanalysis (source open-meteo-archive)
+curl "https://archive-api.open-meteo.com/v1/archive?$LL&$D&hourly=$V&$U" > weather/open-meteo-archive.json
+# Each model's stored forecasts (sources named by model)
+curl "https://historical-forecast-api.open-meteo.com/v1/forecast?$LL&$D&hourly=$V&models=best_match,ncep_nbm_conus&$U" \
+  > weather/open-meteo-historical-forecast.json
+# An airport's observations, from Iowa Environmental Mesonet (source asos-<STATION>): no sun
+curl "https://mesonet.agron.iastate.edu/cgi-bin/request/asos.py?station=<STATION>&data=tmpf&data=dwpf&data=relh&data=drct&data=sknt&data=skyc1&data=skyc2&data=skyc3&data=skyc4&year1=YYYY&month1=MM&day1=DD&year2=YYYY&month2=MM&day2=DD&tz=Etc/UTC&format=onlycomma&latlon=no&missing=M&trace=T&direct=no&report_type=3&report_type=4" \
+  > weather/asos-<STATION>.csv
+```
+
+For this house, the archive is the same data as `ecmwf_ifs`'s stored
+forecasts, and `best_match`'s the same as `ncep_hrrr_conus`'s and
+`gfs_seamless`'s. A CIMIS station's hourly CSV (cimis.water.ca.gov, an account
+needed) is read too, for measured sun; that reader hasn't met a real file yet.
+`weather/` is git-ignored. A home weather station's readings can be a
+weather file too (`weather.py` has the format).
+
+With `[sources]` in the config, the main model uses them too: `outdoor` in
+place of ecobee's outdoor temperature, and `solar` and `wind` add sun (before
+and after noon) and wind (speed × outdoor − indoor) terms to the default form
+(`seasonal+mass+sun+wind`). Rows without the outdoor source's temperature are
+left out. `predict.py` then needs a forecast with radiation and wind. Choose
+sources a forecast can stand in for: `best_match`'s stored forecasts are the
+kind of data `predict.py` plans with. Fitted that way to a year of
+reports, `validate.horizon`'s 6-hour error came out a little lower with the
+windows open, closed and drifting than with ecobee's outdoor temperature and no
+sun or wind.
+
 ## Configuration
 
 `config.toml` holds everything specific to one house; `config.example.toml`
@@ -105,6 +145,7 @@ python model.py                         # fit the model, write model.json, print
 python -m validate.horizon              # check the model tracks the house
 python hindsight.py                     # every past day: when the windows should have been open
 python predict.py forecast.json --indoor 72   # today, from a saved forecast
+python predict.py forecast.json --history recent.csv   # the indoor temperature and thermal mass from a report of the last days
 ```
 
 `model.py` must run first: `hindsight.py` and `predict.py` read the
@@ -131,6 +172,7 @@ python predict.py forecast.json --indoor 74 --windows open --sweep   # what clos
 | `model.py` | Fits the model, prints its coefficients and what they mean in °F per hour (drift with the windows open and closed, gains by hour and through the year, furnace and AC output), and writes it to `model.json`. `--form` picks the model's terms. |
 | `hindsight.py` | Each past day replayed with the model: HVAC runtime with the windows as you had them, against the best time to have opened and closed them. `--since DATE` limits the days. |
 | `predict.py` | The same from now to the next `day_start`, then the day after, from a forecast file: for each, one line saying what to do ("Keep the windows closed", "Open the windows at 5:45am, and close them at 9:15am. Open them again at 8pm, and leave them open overnight", ...), then each hour the windows could change, each hour they're open overnight, and each hour the HVAC runs, with the outdoor temperature, the house under that plan, the minutes of heating or AC to the next hour, and why the windows are open or closed then. The second plan starts from the house, and the windows, as the first leaves them. `--try 09:00-13:00` also runs the windows open for that stretch whatever it does to the house, with the HVAC time against keeping them closed and against the plan, how warm or cool the house gets, and its own hourly table. `--sweep` weighs closing the windows earlier or later (below). |
+| `rooms.py` | Exploratory: a model of each room's sensor (and the thermostat's own), each with the default form's terms plus a pull toward the house average, simulated together, against the one-temperature model and persistence 1, 3 and 6 hours ahead, for the house average and each room, and variants (`--variant`) with another outdoor temperature, and sun, wind and humidity terms, from the weather files. |
 
 Both choose plans the way you would: up to two open stretches a day, the
 first by day and the second opening at least an hour after the first closes,
@@ -155,11 +197,12 @@ is fitted on the real runtime, whatever the setpoints were.
 which is free and needs no API key, saved as the API returns it:
 
 ```bash
-curl "https://api.open-meteo.com/v1/forecast?latitude=<lat>&longitude=<lon>&hourly=temperature_2m&temperature_unit=fahrenheit&timezone=auto&forecast_days=2" > forecast.json
+curl "https://api.open-meteo.com/v1/forecast?latitude=<lat>&longitude=<lon>&hourly=temperature_2m,shortwave_radiation,wind_speed_10m&temperature_unit=fahrenheit&timezone=auto&forecast_days=2" > forecast.json
 ```
 
 It reads `hourly.time` and `hourly.temperature_2m`, in °C or °F, with ISO or
-unix times. With `timezone=auto` the times are in the house's zone; without,
+unix times, and for a model with sun or wind terms, `shortwave_radiation` and
+`wind_speed_10m` (in any unit). With `timezone=auto` the times are in the house's zone; without,
 they're taken as UTC and converted to the computer's local time. A request for
 several models (`models=...`) returns `temperature_2m_<model>` instead; pick one
 with `--model`. The house now comes from the command line: `--indoor` (required),
@@ -207,7 +250,8 @@ and `predict.py` simulate.
 
 ## The model
 
-Per 5-minute interval, by default (the `seasonal+mass` form):
+Per 5-minute interval, by default (the `seasonal+mass` form; with weather
+sources, `seasonal+mass+sun+wind` adds sun and wind terms, under Weather):
 
 ```
 ΔT_indoor = α·(T_out − T_in) + β_heat·S_heat + β_cool·S_cool + γ_cool·S_cool·T_out + gain(hour, time of year)
@@ -279,12 +323,13 @@ mass in the default `seasonal+mass` form fixes most of that (and
 `validate.horizon`'s "closed, drifting" error at 6 hours falls by about a
 third), but:
 
-- `predict.py` is given only the indoor temperature now, so it starts the
-  mass there, as if the house had been at that temperature for hours. After a
-  day that ran hot or cold that's wrong, and `validate.horizon`'s "no
-  history" row shows the cost: most of the gain on drifting hours is lost.
-  `hindsight.py` and `validate.horizon` start it from the indoor temperatures
-  before, so they get the whole of it.
+- `predict.py` given only the indoor temperature now starts the mass there,
+  as if the house had been at that temperature for hours. After a day that ran
+  hot or cold that's wrong, and `validate.horizon`'s "no history" row shows the
+  cost: most of the gain on drifting hours is lost. `--history` with a report
+  of the last day or more (an ecobee download) starts it where those
+  temperatures put it instead. `hindsight.py` and `validate.horizon` start it
+  from the indoor temperatures before, so they get the whole of it.
 - The windows-open regime has no mass term (fitted, it comes out small and
   negative) and keeps the old shape: a weak drift toward outdoors and about
   a steady gain whatever the outdoors, so open windows warm the house

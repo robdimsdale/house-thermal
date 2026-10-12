@@ -5,9 +5,11 @@ When to open and close the windows today, from a forecast.
 Reads an hourly forecast from Open-Meteo (open-meteo.com: free, no API key),
 saved to a file as the API returns it, e.g.
 
-    curl "https://api.open-meteo.com/v1/forecast?latitude=..&longitude=..&hourly=temperature_2m&temperature_unit=fahrenheit&timezone=auto&forecast_days=2" > forecast.json
+    curl "https://api.open-meteo.com/v1/forecast?latitude=..&longitude=..&hourly=temperature_2m,shortwave_radiation,wind_speed_10m&temperature_unit=fahrenheit&timezone=auto&forecast_days=2" > forecast.json
 
-It uses hourly.time and hourly.temperature_2m, interpolated to 5-minute steps.
+It uses hourly.time and hourly.temperature_2m, interpolated to 5-minute steps,
+and for a model with sun or wind terms ([sources] in config.toml),
+shortwave_radiation and wind_speed_10m.
 Temperatures may be °C or °F (hourly_units says which); times may be ISO or
 unix seconds. With the house's timezone in the request (timezone=auto) they are
 taken in that zone; without (GMT, the default) they are converted to this
@@ -18,6 +20,13 @@ The house now comes from the command line: the indoor temperature, and whether
 the windows are open. The indoor temperature is the measured one, not what the
 thermostat shows: in an ecobee download, Current Temp plus DM Offset. The
 display is close enough if that's all there is.
+
+The house's thermal mass (thermal.py) isn't measured. With only --indoor it
+starts at the indoor temperature, as if the house had been there for hours,
+which after a hot or cold day it hasn't. --history gives a report of the hours
+up to now (an ecobee download), and the mass starts where those indoor
+temperatures put it; give at least a day (two time constants).
+validate.horizon's "no history" row shows what starting without it costs.
 
 It plans from now to the next day_start, then the day after that: from
 day_start to the following one, starting from the house, and the windows, as
@@ -36,7 +45,7 @@ temperatures, which decide how long the windows can stay open, are the least
 reliable part of it.
 
 Usage:
-    python predict.py forecast.json --indoor TEMP [--windows open|closed]
+    python predict.py forecast.json (--indoor TEMP | --history REPORT [--indoor TEMP]) [--windows open|closed]
                       [--model MODEL] [--humidity RH] [--now "YYYY-MM-DD HH:MM"]
                       [--try HH:MM-HH:MM ...] [--sweep [all]]
 
@@ -62,15 +71,26 @@ all shows every one.
 """
 import argparse
 import json
+from bisect import bisect_left
 from datetime import datetime, time, timedelta, timezone
 
 import plans
 import thermal
-from common import CONFIG, can_change, clock, is_daytime
+from common import CONFIG, can_change, clock, is_daytime, load_rows
 
 
-def load_forecast(path, model=None):
-    """[(local datetime, °F)] from an Open-Meteo hourly forecast."""
+class Forecast(list):
+    """[(local datetime, °F)], with solar and wind: [(local datetime, W/m²)]
+    and [(local datetime, mph)], each empty if the forecast hasn't it."""
+    solar = wind = ()
+
+
+MPH = {"mp/h": 1.0, "mph": 1.0, "km/h": 0.621371, "m/s": 2.23694, "kn": 1.15078}
+
+
+def load_forecast(path, model=None, need=()):
+    """The Forecast in an Open-Meteo hourly forecast, with solar and wind if
+    need has them (a model with sun or wind terms needs them)."""
     with open(path) as f:
         data = json.load(f)
     hourly = data.get("hourly", {})
@@ -93,14 +113,41 @@ def load_forecast(path, model=None):
             utc = datetime.fromisoformat(t).replace(tzinfo=timezone.utc) - offset
         return (utc + offset if house_zone else utc.astimezone()).replace(tzinfo=None)
 
-    celsius = data.get("hourly_units", {}).get(key, "°C") == "°C"
-    return sorted((local(t), v * 9 / 5 + 32 if celsius else v)
-                  for t, v in zip(hourly["time"], hourly[key]) if v is not None)
+    units = data.get("hourly_units", {})
+    celsius = units.get(key, "°C") == "°C"
+    out = Forecast(sorted((local(t), v * 9 / 5 + 32 if celsius else v)
+                          for t, v in zip(hourly["time"], hourly[key]) if v is not None))
+    suffix = f"_{model}" if model else ""
+    for field, var, conv, shift in (
+            # Radiation is the mean over the hour before its stamp: stamped at the hour's middle.
+            ("solar", "shortwave_radiation", lambda v, u: v, timedelta(minutes=-30)),
+            ("wind", "wind_speed_10m", lambda v, u: v * MPH.get(u, 0.621371), timedelta())):
+        if field not in need:
+            continue
+        k = var + suffix
+        if k not in hourly:
+            raise SystemExit(f"the model has {field} terms, but {path} has no hourly {k}: "
+                             f"fetch it with &hourly=temperature_2m,shortwave_radiation,wind_speed_10m")
+        setattr(out, field, sorted((local(t) + shift, conv(v, units.get(k)))
+                                   for t, v in zip(hourly["time"], hourly[k]) if v is not None))
+    return out
+
+
+def at(series, t):
+    """A [(datetime, value)] series interpolated linearly at t, or None outside it."""
+    i = bisect_left(series, (t,))
+    if i < len(series) and series[i][0] == t:
+        return series[i][1]
+    if i == 0 or i == len(series):
+        return None
+    (t0, a), (t1, b) = series[i - 1], series[i]
+    return a + (t - t0) / (t1 - t0) * (b - a)
 
 
 def interpolate(forecast, start, end):
-    """5-minute steps from start to end, outdoor temperature interpolated
-    linearly between forecast times."""
+    """5-minute steps from start to end, outdoor temperature (and solar and
+    wind, where the forecast has them) interpolated linearly between forecast
+    times."""
     if not forecast or forecast[0][0] > start or forecast[-1][0] < end:
         have = f"{forecast[0][0]} to {forecast[-1][0]}" if forecast else "nothing"
         raise SystemExit(f"forecast covers {have}; need {start} to {end}")
@@ -111,7 +158,9 @@ def interpolate(forecast, start, end):
             j += 1
         (t0, a), (t1, b) = forecast[j], forecast[j + 1]
         f = (t - t0) / (t1 - t0) if t1 > t0 else 0.0
-        steps.append({"dt": t, "outdoor": a + f * (b - a), "humidity": None})
+        steps.append({"dt": t, "outdoor": a + f * (b - a), "humidity": None,
+                      "solar": at(forecast.solar, t) if forecast.solar else None,
+                      "wind": at(forecast.wind, t) if forecast.wind else None})
         t += timedelta(minutes=5)
     return steps
 
@@ -119,7 +168,11 @@ def interpolate(forecast, start, end):
 def main():
     p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     p.add_argument("forecast", help="Open-Meteo hourly forecast JSON")
-    p.add_argument("--indoor", type=float, required=True, help="Indoor temperature now, °F, as measured (not the humidity-adjusted display)")
+    p.add_argument("--indoor", type=float,
+                   help="Indoor temperature now, °F, as measured (not the humidity-adjusted display); "
+                        "with --history, its last reading by default")
+    p.add_argument("--history", help="A report (an ecobee download) of the hours up to now, to start "
+                                     "the thermal mass where they put it")
     p.add_argument("--windows", choices=["open", "closed"], default="closed",
                    help="Whether the windows are open now (default closed)")
     p.add_argument("--model", help="The Open-Meteo model to use, in a response for several")
@@ -139,16 +192,25 @@ def main():
     except FileNotFoundError:
         raise SystemExit(f"{CONFIG.model} not found: run model.py first")
 
-    forecast = load_forecast(args.forecast, args.model)
-    indoor, humidity, windows = args.indoor, args.humidity, args.windows
+    forecast = load_forecast(args.forecast, args.model, thermal.needs(model["form"]))
+    humidity, windows = args.humidity, args.windows
 
     now = args.now or datetime.now()
     now = now.replace(second=0, microsecond=0) - timedelta(minutes=now.minute % 5)
+    mass, history = None, ""
+    if args.history:
+        indoor, mass, history = mass_from_history(args.history, now, args.indoor)
+    elif args.indoor is None:
+        raise SystemExit("give --indoor, or --history to take it from")
+    else:
+        indoor = args.indoor
 
     gaps = [(b[0] - a[0]).total_seconds() / 3600 for a, b in zip(forecast, forecast[1:]) if b[0] > now]
     rh = f", {humidity:.0f}%RH" if "beta_humidity" in model["closed"] else ""
     every = f"{min(gaps):.0f}" if min(gaps) == max(gaps) else f"{min(gaps):.0f}–{max(gaps):.0f}"
     print(f"Now {now:%a %Y-%m-%d} {clock(now.time())}: indoor {indoor:.1f}°F{rh}, windows {windows}.")
+    if history:
+        print(history)
     print(f"Forecast every {every} hours, interpolated; model {model['form']}; "
           f"comfort range {CONFIG.day_heat:.0f}–{CONFIG.day_cool:.0f}°F.")
 
@@ -157,7 +219,7 @@ def main():
     title = (f"Today, {now:%a %b %-d}" if is_daytime(now) else "Tonight") if now.time() >= CONFIG.day_start \
         else f"Until {clock(CONFIG.day_start)}"
     state = plan_day(model, forecast, now, first_end, indoor, windows, humidity, title, now=True,
-                     tries=args.tries, sweep=args.sweep)
+                     tries=args.tries, mass=mass, sweep=args.sweep)
     left = args.tries
     if state is not None:
         indoor, windows, mass, left = state
@@ -168,6 +230,40 @@ def main():
         left = state[-1] if state is not None else left
     for spec in left:
         print(f"\n--try {spec[2]}: its opening time isn't a 5-minute step in the days planned.")
+
+
+HISTORY_GAP = timedelta(hours=3)  # longest gap in the history to carry the mass across
+
+
+def mass_from_history(path, now, indoor=None):
+    """(indoor now, thermal mass now, a line saying so) from a report of the
+    hours up to now: the mass follows the report's indoor temperatures
+    (Current Temp plus DM Offset) as thermal.masses does, holding the last
+    reading across gaps up to HISTORY_GAP (it starts again after a longer
+    one), and then the indoor temperature now (the report's last reading
+    unless given) up to now."""
+    rows = [r for r in load_rows(path, sources=False) if r["dt"] <= now]
+    if not rows:
+        raise SystemExit(f"{path}: no readings up to {now}")
+    if now - rows[-1]["dt"] > HISTORY_GAP:
+        raise SystemExit(f"{path}: the last reading is at {rows[-1]['dt']}, more than "
+                         f"{HISTORY_GAP.total_seconds() / 3600:.0f} hours before now")
+    m, start = rows[0]["indoor"], rows[0]["dt"]
+    for r0, r1 in zip(rows, rows[1:]):
+        gap = r1["dt"] - r0["dt"]
+        if gap > HISTORY_GAP:
+            m, start = r1["indoor"], r1["dt"]
+            continue
+        for _ in range(round(gap.total_seconds() / 300)):
+            m = thermal.mass_step(m, r0["indoor"])
+    t = rows[-1]["indoor"] if indoor is None else indoor
+    for _ in range(round((now - rows[-1]["dt"]).total_seconds() / 300)):
+        m = thermal.mass_step(m, t)
+    hours = (now - start).total_seconds() / 3600
+    short = (f"; only {hours:.0f} hours, so it's still partly where it started"
+             if hours < 2 * thermal.MASS_TAU else "")
+    return t, m, (f"Thermal mass {m:.1f}°F, from the indoor temperatures since "
+                  f"{start:%a} {clock(start.time())}{short}.")
 
 
 def plan_day(model, forecast, start, end, indoor, windows, humidity, title, now, tries=(), mass=None,
@@ -263,7 +359,7 @@ def left_open(model, steps, k, t, humidity, when):
         if j > k and not (thermal.covers(model, "open", s["dt"]) and can_change(s["dt"])):
             break
         beyond |= not plans.in_open_range(model, t, s["outdoor"])
-        t += thermal.step(model["open"], t, s["outdoor"], 0.0, 0.0, humidity, s["dt"])
+        t += thermal.step(model["open"], t, s["outdoor"], 0.0, 0.0, humidity, s["dt"], solar=s["solar"], wind=s["wind"])
         if t > hot:
             hot, at = t, j + 1
     return f"{hot:.1f}°F at {when(at)}" + ("*" if beyond else "")
@@ -427,7 +523,8 @@ def reason(model, steps, k, t, o, dt, is_open, plan, closed_early, when, humidit
     lo, hi = CONFIG.day_heat, CONFIG.day_cool
     # Where the house heads with the windows open: outdoor air, sun and other gains.
     covered = thermal.covers(model, "open", dt)
-    warming = covered and thermal.step(model["open"], t, o, 0.0, 0.0, humidity, dt) > 0
+    sw, w = steps[k]["solar"], steps[k]["wind"]
+    warming = covered and thermal.step(model["open"], t, o, 0.0, 0.0, humidity, dt, solar=sw, wind=w) > 0
     why = f"the house {'warming' if warming else 'cooling'} within {lo:.0f}–{hi:.0f}°F"
     if is_open:
         overnight = "" if can_change(dt) else f"; left open overnight"
@@ -441,10 +538,11 @@ def reason(model, steps, k, t, o, dt, is_open, plan, closed_early, when, humidit
         side = "warmer" if o > t else "cooler"
         return (f"closed: {o:.1f}°F outside, {abs(o - t):.0f}°F {side} than the house; "
                 f"beyond the windows-open data ({a:+.0f} to {b:+.0f}°F)")
-    if not plans.harmless(model, t, o, humidity, dt):
+    if not plans.harmless(model, t, o, humidity, dt, sw, w):
         hour = t
         for s in steps[k:k + 12]:
-            hour += thermal.step(model["open"], hour, s["outdoor"], 0.0, 0.0, humidity, s["dt"])
+            hour += thermal.step(model["open"], hour, s["outdoor"], 0.0, 0.0, humidity, s["dt"],
+                                 solar=s["solar"], wind=s["wind"])
         return (f"closed: with {o:.1f}°F outside, open windows would take the house past "
                 f"{hi if warming else lo:.0f}°F ({hour:.1f}°F in an hour)")
     # The next stretch still to come, if any.

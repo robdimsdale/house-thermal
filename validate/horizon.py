@@ -5,14 +5,15 @@ A 5-minute change in indoor temperature is often one or two of the
 thermostat's 0.1°F steps, so the per-interval R² that fitting reports says
 little about whether the model tracks the house. This tests that instead.
 
-Days are split into folds. For each fold, each form in thermal.FORMS is fitted
+Days are split into folds. For each fold, each form in thermal.FORMS (those
+with sun or wind only with weather sources in config.toml) is fitted
 on the other days. Then on this fold's days, from every hour on the hour, the
 indoor temperature is simulated forward through the real outdoor temperatures,
 HVAC runtimes and window states, and compared with the real indoor temperature
 1, 3 and 6 hours later. Persistence (indoor stays where it started) is the
 baseline to beat. The thermal mass starts where the indoor temperatures before
-it put it (thermal.masses); "no history" starts it at the indoor temperature,
-as predict.py does.
+it put it (thermal.masses); "no history" starts the default form's at the
+indoor temperature, as predict.py does.
 
 Starts are split by the window state, and windows-closed starts where the
 house gets 3°F (DRIFT) or more beyond a setpoint within the 6 hours are counted
@@ -29,7 +30,7 @@ import numpy as np
 import thermal
 from common import load_rows
 
-NO_HISTORY = f"{thermal.DEFAULT_FORM}, no history"
+
 
 HORIZONS = (12, 36, 72)  # 5-minute steps: 1, 3 and 6 hours
 DRIFT = 3.0  # °F beyond a setpoint
@@ -52,7 +53,7 @@ def simulate(model, rows, i, steps, mass):
     out = []
     for r in rows[i:i + steps]:
         t, m = (t + thermal.step(model[r["window"]], t, r["outdoor"], r["heat_sec"], r["cool_sec"], r["humidity"],
-                                 r["dt"], m), thermal.mass_step(m, t))
+                                 r["dt"], m, r.get("solar"), r.get("wind")), thermal.mass_step(m, t))
         out.append(t)
     return out
 
@@ -64,7 +65,12 @@ def main():
     args = p.parse_args()
 
     rows = load_rows(args.reports)
-    run = thermal.runs(rows, need_humidity=True)  # so every form can simulate them
+    # The forms the rows have the inputs for: with sun and wind only from weather files ([sources]).
+    forms = [f for f in thermal.FORMS if all(any(r.get(n) is not None for r in rows) for n in thermal.needs(f))]
+    default = thermal.default_form()
+    no_history = f"{default}, no history"
+    need = set().union(*(thermal.needs(f) for f in forms))
+    run = thermal.runs(rows, need_humidity=True, need=need)  # so every form can simulate them
     starts = [i for i, r in enumerate(rows) if r["dt"].minute == 0 and run[i] >= HORIZONS[-1]]
     fold_of = lambda r: r["dt"].date().toordinal() % args.folds
     mass = thermal.masses(rows)
@@ -73,7 +79,7 @@ def main():
     errors = defaultdict(lambda: defaultdict(list))
     for k in range(args.folds):
         train = [r for r in rows if fold_of(r) != k]
-        models = {form: thermal.fit(train, form) for form in thermal.FORMS}
+        models = {form: thermal.fit(train, form) for form in forms}
         for form, m in models.items():
             if m["open"] is None or m["closed"] is None:
                 raise SystemExit(f"fold {k}: too little data to fit {form}")
@@ -86,14 +92,14 @@ def main():
                 continue
             groups = [rows[i]["window"]] + (["closed, drifting"] if drifting(rows[i:i + HORIZONS[-1] + 1]) else [])
             sims = {form: simulate(m, rows, i, HORIZONS[-1], mass[i]) for form, m in models.items()}
-            sims[NO_HISTORY] = simulate(models[thermal.DEFAULT_FORM], rows, i, HORIZONS[-1], rows[i]["indoor"])
+            sims[no_history] = simulate(models[default], rows, i, HORIZONS[-1], rows[i]["indoor"])
             for g in groups:
                 for h in HORIZONS:
                     errors["persistence"][(g, h)].append(rows[i]["indoor"] - rows[i + h]["indoor"])
                     for name, sim in sims.items():
                         errors[name][(g, h)].append(sim[h - 1] - rows[i + h]["indoor"])
 
-    names = ["persistence", *thermal.FORMS, NO_HISTORY]
+    names = ["persistence", *forms, no_history]
     print(f"{len(starts)} hourly starts over {len({rows[i]['dt'].date() for i in starts})} days, "
           f"{args.folds} folds by day")
     print("Error in simulated indoor temperature (°F), by window state at the start:")
