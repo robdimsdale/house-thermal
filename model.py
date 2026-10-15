@@ -26,7 +26,7 @@ from datetime import datetime, time
 import numpy as np
 
 import thermal
-from common import CONFIG, clock, load_rows
+from common import CONFIG, clock, load_rows, window_set
 
 LABELS = {
     "alpha": "α·(T_out − T_in)",
@@ -85,9 +85,14 @@ def print_model(model, rows):
                        + (["gain(hour of day, time of year)" if seasonal else "gain(hour of day)"] if hourly else [])))
     print("per 5-minute interval; runtime in seconds.")
 
+    vent = model.get("vent")
     print(f"\n  {'Regime':<8} {'n':>7}  " + " ".join(f"{t:>13}" for t in terms) + f"  {'R²':>6}")
     for key in thermal.REGIMES:
         r = model[key]
+        if key == "open" and vent:
+            print(f"  {key:<8} {vent['n']:>7}  the closed regime plus vent_window {vent['vent_window']:.4g} × windows open"
+                  f" × (T_out − T_in)  {vent['r2']:>6.3f}")
+            continue
         if r is None:
             print(f"  {key:<8} (insufficient data)")
             continue
@@ -99,7 +104,10 @@ def print_model(model, rows):
         lo, hi = model["open_range"]
         print(f"  The windows-open data covers outdoor − indoor from {lo:+.1f} to {hi:+.1f}°F (5th–95th percentile).")
     seen = len(thermal.open_night_pairs(thermal.intervals(rows)))
-    if model.get("open_night"):
+    if vent:
+        print(f"  Open windows from the windows file only: {vent['n']} intervals ({vent['n'] / 12:.0f} hours), "
+              f"{model['open_night'] / 12:.0f} of those hours at night.")
+    elif model.get("open_night"):
         print(f"  Windows open at night: {model['open_night']} intervals ({model['open_night'] / 12:.0f} hours), fitted.")
     elif seen:
         print(f"  Windows open at night: {seen} intervals, fewer than {thermal.MIN_OPEN_NIGHT}"
@@ -111,6 +119,14 @@ def print_model(model, rows):
     for key in thermal.REGIMES:
         r = model[key]
         if r is None:
+            continue
+        if key == "open" and vent:
+            per = vent["vent_window"] * 12
+            day, night = window_set("day"), window_set("night")
+            print(f"\n  Windows open: as closed (below), plus ventilation of {per:+.4f} per open window "
+                  f"per °F of outdoor − indoor")
+            print(f"    Day set, {day} windows: {per * day:+.3f} per °F more drift ({per * day * 10:+.1f} at 10°F); "
+                  f"night set, {night}: {per * night:+.3f} ({per * night * 10:+.1f} at 10°F)")
             continue
         print(f"\n  Windows {key}:")
         for name, label in (("alpha", ""), ("alpha_day", " by day"), ("alpha_night", " by night")):

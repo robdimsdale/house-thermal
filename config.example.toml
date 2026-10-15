@@ -8,6 +8,9 @@ reports = "data"
 model = "model.json"
 # Historical weather files (see README, Weather).
 weather = "weather"
+# Which windows were open, recorded (see README, Windows). Where it covers the
+# report it decides, at any hour, over the System Setting rule below.
+windows = "windows.csv"
 
 # Weather sources (in the weather files) for the model, in place of ecobee's
 # outdoor temperature, and for sun and wind terms. Leave out for neither.
@@ -24,8 +27,8 @@ day_end = "18:00"
 # leave them open overnight, but not close them then.
 bedtime = "22:00"
 
-# During the day, the analysis takes System Setting "off" to mean the windows
-# are open (turn the system off when you open them), and otherwise closed; at
+# Where the windows file doesn't cover the report: during the day, the
+# analysis takes System Setting "off" to mean the windows are open (turn the system off when you open them), and otherwise closed; at
 # night, closed. Where that's wrong, or the report is, say what the house was
 # doing under [[overrides]] (they go at the end of this file, after the tables).
 # From this date on, "off" means open at night too: set it when you start
@@ -33,6 +36,31 @@ bedtime = "22:00"
 # windows = "closed" overrides. The model needs 6 hours of windows open at night
 # before plans keep them open after day_end.
 # off_means_open_at_night_from = "2024-06-01"
+
+# With a windows file (windows, default windows.csv; see the README): the windows a plan opens, by the names
+# in the file, or "all" (the default). The day set by day and up to bedtime,
+# the night set (default: the day set) from bedtime to day_start.
+# [window_sets]
+# day = "all"
+# night = ["kitchen_sink", "upstairs_bathroom"]
+
+# Where each window is, for python -m validate.ventilation: the compass bearing
+# each side of the house faces, and each window's side, floor (one of
+# [floor_heights]) and open area in ft² as you usually open it.
+# [facades]
+# front = 90
+# back = 270
+# [openings]
+# kitchen_sink = { faces = "back", floor = "downstairs", area = 2 }
+# upstairs_bathroom = { faces = "back", floor = "upstairs", area = 1 }
+# How high each floor in [openings] is, from 0 (the lowest) to 1 (the top),
+# for validate.ventilation's floors and stack variants. Leave out for
+# downstairs = 0, mid = 0.5 (one between them, e.g. on the stairs) and
+# upstairs = 1; with more floors, name each, e.g.
+# [floor_heights]
+# ground = 0
+# first = 0.5
+# second = 1
 
 [setpoints]
 # The range you're comfortable in during the day: the thermostat holds it
@@ -60,6 +88,12 @@ open_windows_worth = 10
 # How close, in minutes, your real opening and closing times must be to the
 # best plan's for hindsight.py to call them aligned rather than early or late.
 aligned_within = 15
+# How far, in °F, plans may leave the windows open overnight (bedtime to
+# day_start, when they can't be closed) beyond the outdoor-minus-indoor range
+# the windows-open data covers (its 5th to 95th percentile), where the model is
+# extrapolating, rather than rule the plan out. By day they close at the
+# range's edge. 0 keeps them strictly within it.
+open_range_margin = 2
 
 [comfort]
 # For predict.py --sweep, which weighs closing the windows earlier or later.
@@ -75,14 +109,16 @@ aligned_within = 15
 
 # Stretches where you say what the house was doing, over what the report
 # implies. start and end are dates or local times ("2024-08-14 15:30"); a range
-# of dates includes its last day, and times are [start, end). Each says either
-# or both of:
+# of dates includes its last day, and times are [start, end). Each says one or
+# more of:
 #   windows = "open" or "closed", at any hour, whatever the System Setting.
 #     This is the only way to say the windows were open at night; with 6 hours
 #     or more of those, the model fits open windows at night too.
 #   hvac = "off": nothing ran although the thermostat called for it and
 #     reported the runtime (e.g. a dead blower). The model takes the runtime as
 #     0, so the house's drift is fitted, not counted as heating or cooling.
+#   data = "bad": the report's readings are wrong (e.g. the thermostat lost
+#     power and repeated its last ones), so those rows are left out.
 # hindsight.py leaves out days an override covers, unless it says only
 # windows = "open" (at night, if the model covers that). The model has no heating or
 # cooling with the windows open, so don't say windows = "open" while it ran.

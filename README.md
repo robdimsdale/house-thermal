@@ -76,26 +76,53 @@ reports, `validate.horizon`'s 6-hour error came out a little lower with the
 windows open, closed and drifting than with ecobee's outdoor temperature and no
 sun or wind.
 
+### Windows
+
+Where it can, the analysis reads which windows were open from a record of
+them, `windows.csv` (`windows` in the config), rather than infer it from the
+System Setting. An exporter can write it from, say, Home Assistant's
+window toggles: a row per 5 minutes,
+stamped as the report's are, with the share of it that any window was open
+(`windows_open`) and each window's own share. A row is open when any window
+was for at least half of it (`common.OPEN_SHARE`), and the sum of the shares
+is how many were open. With 12 hours or more of it, the windows-open regime
+is fitted to it alone, as the closed house plus ventilation through each open
+window (under The model). `[window_sets]` in the config says which windows a
+plan opens: the `day` set by day and in the evening, and the `night` set from
+`bedtime` to `day_start`, so a plan left open overnight has as many open as
+you'd leave. `[facades]` and `[openings]` say where each window is, which
+side of the house and floor, and how big an opening it makes, for
+`validate.ventilation`. Rerun the export after adding downloads: from the file's
+first row on, rows it doesn't cover fall back to the System Setting rule
+below, and the scripts warn how many there are. They also warn about rows the
+file has open while the HVAC ran, which the model takes as open with no HVAC.
+
 ## Configuration
 
 `config.toml` holds everything specific to one house; `config.example.toml`
-documents each setting. The one assumption to know about: **the analysis takes
-System Setting "off" during the day to mean the windows are open**, i.e. that
+documents each setting. The one assumption to know about: **where the windows
+file doesn't cover the report, the analysis takes System Setting "off" during
+the day to mean the windows are open**, i.e. that
 you turn the system off when you open them. Outside `day_start`..`day_end` the
 windows are taken as closed (i.e. the windows are assumed closed overnight).
 
 Where that's wrong, or the report is, say what the house was doing in
 `[[overrides]]`: a start and end (dates, or times), and `windows = "open"` or
-`"closed"`, `hvac = "off"`, or both. An override beats both the System Setting
-and the overnight default. Use `windows = "closed"` for days away with the
+`"closed"`, `hvac = "off"`, `data = "bad"`, or more than one. An override
+beats the windows file, the System Setting and the overnight default. Use `windows = "closed"` for days away with the
 system off. Use `hvac = "off"` when the HVAC breaks while the thermostat keeps
 calling for it (a dead blower, say): the report still shows it running, and the
 model takes the runtime there as 0, so the house's drift with nothing running
 is fitted, not counted as the AC or furnace losing. A long stretch of that, with
-the windows closed, is data the model rarely gets. `hindsight.py` leaves out
-days an override covers, unless it says only `windows = "open"`.
+the windows closed, is data the model rarely gets. Use `data = "bad"` where the
+report's readings themselves are wrong, e.g. the thermostat lost power and
+repeated its last readings until it came back: those rows are left out.
+`hindsight.py` leaves out days an override covers, unless it says only
+`windows = "open"`.
 
-**Windows open at night** (after `day_end`) are recorded one of two ways:
+**Windows open at night** (after `day_end`) come from the windows file where
+it covers the report, and a model fitted to it covers them as it does the day.
+Before it, they're recorded one of two ways:
 
 - Set `off_means_open_at_night_from` to the date you start opening them in the
   evening. From then on, System Setting "off" means open at night too, so turn
@@ -143,6 +170,7 @@ From the repo root, with the virtualenv active (`source .venv/bin/activate`, or
 python -m validate.reports              # check the downloads
 python model.py                         # fit the model, write model.json, print the analysis
 python -m validate.horizon              # check the model tracks the house
+python -m validate.ventilation          # ways of modelling the open windows, on the days the windows file records
 python hindsight.py                     # every past day: when the windows should have been open
 python predict.py forecast.json --indoor 72   # today, from a saved forecast
 python predict.py forecast.json --history recent.csv   # the indoor temperature and thermal mass from a report of the last days
@@ -180,9 +208,10 @@ up to `bedtime` (so the windows can close for the heat of the afternoon and
 open again after it, until bedtime or overnight); no opening or closing
 between `bedtime` and `day_start`, so a plan that would need the windows
 closed overnight is out; open only while that's harmless (outdoor-minus-indoor within what the
-windows-open data covers, and the next 5 minutes with them open wouldn't take
-the house out of the comfort range, so pre-cooling on a summer morning is
-fine), and among plans within `open_windows_worth` HVAC minutes of the
+windows-open data covers, or overnight within `open_range_margin` of it, and the next 5 minutes with them open wouldn't take
+the house out of the setpoints the thermostat would hold with them closed,
+`night_heat`..`night_cool` from `day_end`, so pre-cooling on a summer morning is
+fine, but letting the house warm past `night_cool` on a warm evening isn't), and among plans within `open_windows_worth` HVAC minutes of the
 cheapest, open longest.
 
 `hindsight.py` replays each day with the setpoints in your config
@@ -241,10 +270,12 @@ for another directory:
 | Script | What it checks |
 | --- | --- |
 | `reports.py` | The downloads as merged: each file's dates, gaps, overlaps that disagree, empty and implausible values. |
-| `horizon.py` | Each form of the model simulated 1, 3 and 6 hours ahead on days it wasn't fitted to, against the real indoor temperature and against assuming it stays put, from windows-open and closed hours, and from closed hours where the house got 3°F or more beyond a setpoint. The test of whether the model tracks the house. |
+| `horizon.py` | Each form of the model simulated 1, 3 and 6 hours ahead on days it wasn't fitted to, against the real indoor temperature and against assuming it stays put, from windows-open and closed hours, and from closed hours where the house got 3°F or more beyond a setpoint. The test of whether the model tracks the house. With a model fitted to the windows file, hours whose next 6 include open windows it doesn't count are left out. |
+| `ventilation.py` | Ways of modelling the open windows on the days the windows file records, each day held out in turn: the closed house plus ventilation by the number of windows open (the model's), their area, wind through them, air through the house from the side facing the wind to the side away from it, and warm air rising from downstairs openings to upstairs ones, from `[openings]`, `[facades]` and `[floor_heights]`; against the open regime fitted the old way. |
 
 `common.py` holds what they share: the config, the report loader (blank cells
-and ecobee's `-5002` "no value" are missing), and the window-state rule.
+and ecobee's `-5002` "no value" are missing), the windows file and the
+window-state rule.
 `thermal.py` is the model, and `plans.py` the window plans that `hindsight.py`
 and `predict.py` simulate.
 
@@ -279,14 +310,36 @@ Other forms (`thermal.FORMS`) leave out the mass (`seasonal`), use gains by hour
 constant gain, let α vary with outdoor temperature, or add a humidity term;
 `validate.horizon` compares them, and `model.py --form` picks one.
 
+With 12 hours or more of the windows file (`thermal.VENT_MIN`), the windows-open
+regime is instead the closed one plus ventilation through each open window:
+
+```
+ΔT_indoor(open) = ΔT_indoor(closed, as the HVAC ran) + v·n·(T_out − T_in)
+```
+
+with `n` the number of windows open and `v` fitted to the recorded open rows
+alone. Those include the thermal mass and the closed house's gains and sun, so
+a few days of record are enough for the one coefficient, and nights are no
+different from days. The rows the System Setting says were open, before the
+record, are left out: they include winter days with the system off and the
+windows shut, which made the old open regime drift toward outdoors more slowly
+than the closed house. With a few days of record, `validate.ventilation` put the
+6-hour error on a held-out day well below that of the open regime fitted the
+old way. Counting the windows did better than weighting them by
+area, splitting them by floor, or adding wind, cross-ventilation or stack
+terms, none of whose coefficients held steady from day to day yet.
+
 The gains also absorb anything regular that isn't heat: the blended
 temperature can jump when the comfort setting changes and the thermostat
 counts different sensors, and that shows up as a large gain at that hour.
 
 The fit also records the range of outdoor-minus-indoor temperature the
-windows-open data covers (5th to 95th percentile). Outside it the open-window
+windows-open data covers (5th to 95th percentile; with the windows file,
+the recorded rows'). Outside it the open-window
 model would be extrapolating, so `hindsight.py` and `predict.py` don't keep
-the windows open there. If you rarely have the windows open when it's warmer
+the windows open there. Overnight, when they can't be closed, a plan may go
+`open_range_margin` (default 2°F) beyond it rather than be ruled out; `predict.py`
+marks the hours beyond the range itself with `*`. If you rarely have the windows open when it's warmer
 outside than in, the model can't say what that would do, and won't recommend
 it.
 
@@ -330,9 +383,9 @@ third), but:
   of the last day or more (an ecobee download) starts it where those
   temperatures put it instead. `hindsight.py` and `validate.horizon` start it
   from the indoor temperatures before, so they get the whole of it.
-- The windows-open regime has no mass term (fitted, it comes out small and
-  negative) and keeps the old shape: a weak drift toward outdoors and about
+- Without the windows file, the windows-open regime has no mass term (fitted,
+  it comes out small and negative) and keeps the old shape: a weak drift toward outdoors and about
   a steady gain whatever the outdoors, so open windows warm the house
-  all day and `predict.py`'s Left open peak is always the last hour they can
+  all day and `predict.py`'s Extremes if left open always peak at the last hour they can
   be open. Days with the system off and the windows shut, counted as open,
   would make it look like that; overrides are the fix.

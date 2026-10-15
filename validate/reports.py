@@ -6,7 +6,7 @@ Checks:
   - each file covers exactly the dates in its header, at 5-minute intervals
   - every file is from the same thermostat
   - no gaps between files, and no timestamp out of order
-  - overlapping files agree
+  - overlapping files: what a later download revises, and unfinished rows dropped
   - key columns parse as numbers and are within sane ranges
 
 Daylight saving changes (one missing hour in spring, one repeated hour in

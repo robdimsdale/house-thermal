@@ -52,7 +52,7 @@ def simulate(model, rows, i, steps, mass):
     t, m = rows[i]["indoor"], mass
     out = []
     for r in rows[i:i + steps]:
-        t, m = (t + thermal.step(model[r["window"]], t, r["outdoor"], r["heat_sec"], r["cool_sec"], r["humidity"],
+        t, m = (t + thermal.step(thermal.regime(model, r["window"], r.get("open_windows")), t, r["outdoor"], r["heat_sec"], r["cool_sec"], r["humidity"],
                                  r["dt"], m, r.get("solar"), r.get("wind")), thermal.mass_step(m, t))
         out.append(t)
     return out
@@ -86,8 +86,9 @@ def main():
         for i in starts:
             if fold_of(rows[i]) != k:
                 continue
-            # Open nights the training folds had too few of to fit: no model covers them.
-            if not all(thermal.covers(m, r["window"], r["dt"])
+            # Open nights the training folds had too few of to fit, or with a vent model,
+            # open rows the windows file doesn't count: no model can step them.
+            if not all(thermal.can_step(m, r)
                        for m in models.values() for r in rows[i:i + HORIZONS[-1]]):
                 continue
             groups = [rows[i]["window"]] + (["closed, drifting"] if drifting(rows[i:i + HORIZONS[-1] + 1]) else [])

@@ -20,7 +20,7 @@ big that error is.
 The thermostat holds the setpoints while the windows are closed. The best
 plan follows plans.py's rules: one open stretch by day and one in the evening,
 no opening or closing between bedtime and day_start, open only while that
-wouldn't take the house out of the comfort range, and among plans within
+wouldn't take the house out of the setpoints (the night's from day_end), and among plans within
 open_windows_worth HVAC minutes of the cheapest, the windows open longest.
 Your timing says how your windows differed from it, where by more than
 aligned_within minutes (30 by default). The comfort column says how warm (or cool) the house got while the

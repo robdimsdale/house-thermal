@@ -18,20 +18,28 @@ after it:
   open until the next day_start. It has to stay open at least an hour, or
   it's not worth reopening.
 
-Nobody opens or closes windows between bedtime and day_start. Open windows
+Nobody opens or closes windows between bedtime and day_start. With a model
+fitted to the windows file, an open stretch opens config.toml's day window
+set, and the night set from bedtime (thermal.open_at). Open windows
 after day_end need a model fitted to windows-open nights (thermal.covers);
 without one, they close at day_end.
 
 The windows are open only while that's harmless: while the
 outdoor-minus-indoor temperature is within what the windows-open data covers
 (the model's open_range, so it isn't extrapolating), and the next 5 minutes
-with them open wouldn't take the house out of the day comfort range
-(day_heat..day_cool), or would bring it back toward the range. That allows
+with them open wouldn't take the house out of the setpoints the thermostat
+would hold with them closed (day_heat..day_cool by day, night_heat..night_cool
+from day_end), or would bring it back toward them. Past those, the HVAC would
+only have to undo it once they close, and overnight the house would be warmer
+or cooler than the night setpoints ask for, so on an evening warmer than
+night_cool they stay closed. That allows
 pre-cooling a house toward day_heat on a summer morning, and pre-warming it
 toward day_cool on a winter afternoon. The same test decides opening and
 staying open, so a stretch closes early the moment it fails; once closed early
 it stays closed. A stretch that would have to close between bedtime and
-day_start can't, so that plan is out.
+day_start can't, so that plan is out; there, open_range_margin °F beyond the
+open_range still passes, so a brief excursion overnight doesn't rule out
+leaving the windows open.
 
 The search is in two passes: the best first stretch on its own, then the best
 second stretch after it, or with no first stretch. Among plans within
@@ -56,24 +64,27 @@ def setpoints(dt):
     return CONFIG.night_heat, CONFIG.night_cool
 
 
-def in_open_range(model, t, o):
+def in_open_range(model, t, o, margin=0.0):
     """Whether outdoor-minus-indoor is within what the windows-open data covers,
-    so the open regime isn't extrapolating."""
+    so the open regime isn't extrapolating, or within margin °F of it."""
     lo, hi = model.get("open_range") or (float("-inf"), float("inf"))
-    return lo <= o - t <= hi
+    return lo - margin <= o - t <= hi + margin
 
 
-def harmless(model, t, o, humidity=None, dt=None, solar=None, wind=None):
+def harmless(model, t, o, humidity=None, dt=None, solar=None, wind=None, margin=0.0, mass=None):
     """Whether the windows can be open for the 5 minutes from dt, with the house
-    at t and the outdoors at o (and the sun and wind at solar, wind): the model
-    has seen the windows open in such conditions, and its next step with them
-    open doesn't take the house further out of the comfort range."""
+    at t, the outdoors at o and the thermal mass at mass (None: at t), and the
+    sun and wind at solar, wind: the model
+    has seen the windows open in such conditions (give or take margin °F), and
+    its next step with them open doesn't take the house further out of the
+    setpoints at dt (setpoints; the day's without dt)."""
     if dt is not None and not thermal.covers(model, "open", dt):
         return False
-    if not in_open_range(model, t, o):
+    if not in_open_range(model, t, o, margin):
         return False
-    nxt = t + thermal.step(model["open"], t, o, 0.0, 0.0, humidity, dt, solar=solar, wind=wind)
-    return not ((nxt > CONFIG.day_cool and nxt > t) or (nxt < CONFIG.day_heat and nxt < t))
+    lo, hi = setpoints(dt) if dt is not None else (CONFIG.day_heat, CONFIG.day_cool)
+    nxt = t + thermal.step(thermal.open_at(model, dt), t, o, 0.0, 0.0, humidity, dt, mass, solar, wind)
+    return not ((nxt > hi and nxt > t) or (nxt < lo and nxt < t))
 
 
 def wants(plan):
@@ -94,7 +105,9 @@ def simulate(model, steps, indoor, wants_open, humidity=None, rules=True, trace=
     early, when that isn't harmless, and once a stretch closes early it stays
     closed; if that would be between bedtime and day_start (after step 0), the
     plan can't be followed and the HVAC seconds are infinite. Without `rules`,
-    the windows follow wants_open, as for replaying a real day. `humidity`
+    the windows follow wants_open, as for replaying a real day, and as many
+    are open as the step's open_windows says, where it does. Otherwise, the
+    window set for the time of day (common.planned_windows). `humidity`
     stands in for steps without one. `mass` is the thermal mass's temperature
     at the start (thermal.masses), or None for the same as indoor. `trace`, a
     list, gets each step's (indoor at its start, windows open, heating
@@ -110,14 +123,18 @@ def simulate(model, steps, indoor, wants_open, humidity=None, rules=True, trace=
         i = wants_open(k)
         is_open = i is not None and i not in closed_early
         sw, w = s.get("solar"), s.get("wind")
-        if rules and is_open and not harmless(model, t, o, rh, s["dt"], sw, w):
-            if k > 0 and not can_change(s["dt"]):
+        stuck = k > 0 and not can_change(s["dt"])
+        if rules and is_open and not harmless(model, t, o, rh, s["dt"], sw, w,
+                                              CONFIG.open_range_margin if stuck else 0.0, m):
+            if stuck:
                 return math.inf, closed_early
             closed_early[i], is_open = k, False
         if is_open:
             if trace is not None:
                 trace.append((t, True, 0.0, 0.0, m))
-            t, m = t + thermal.step(model["open"], t, o, 0.0, 0.0, rh, s["dt"], m, sw, w), thermal.mass_step(m, t)
+            n = s.get("open_windows") if not rules else None
+            coeffs = thermal.regime(model, "open", n) if n else thermal.open_at(model, s["dt"])
+            t, m = t + thermal.step(coeffs, t, o, 0.0, 0.0, rh, s["dt"], m, sw, w), thermal.mass_step(m, t)
             continue
         heat_set, cool_set = setpoints(s["dt"])
         heat_s, cool_s = (300.0, 0.0) if t < heat_set else (0.0, 300.0) if t > cool_set else (0.0, 0.0)

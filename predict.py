@@ -38,7 +38,7 @@ are open only while that's harmless, nobody opens or closes them between
 bedtime and day_start, and among plans within open_windows_worth HVAC minutes
 of the cheapest, the longest open wins. With the windows open now, "now" is a
 plan too. Evenings need a model fitted to some windows-open nights
-(off_means_open_at_night_from, or overrides, in config.toml).
+(the windows file, or off_means_open_at_night_from or overrides in config.toml).
 
 Tomorrow is less certain than today: the forecast's overnight and morning
 temperatures, which decide how long the windows can stay open, are the least
@@ -71,6 +71,7 @@ all shows every one.
 """
 import argparse
 import json
+import math
 from bisect import bisect_left
 from datetime import datetime, time, timedelta, timezone
 
@@ -212,7 +213,8 @@ def main():
     if history:
         print(history)
     print(f"Forecast every {every} hours, interpolated; model {model['form']}; "
-          f"comfort range {CONFIG.day_heat:.0f}–{CONFIG.day_cool:.0f}°F.")
+          f"windows open within {CONFIG.day_heat:.0f}–{CONFIG.day_cool:.0f}°F by day, "
+          f"{CONFIG.night_heat:.0f}–{CONFIG.night_cool:.0f}°F from {clock(CONFIG.day_end)}.")
 
     # From now to the next day_start; then from there to the one after.
     first_end = datetime.combine(now.date() + timedelta(days=now.time() >= CONFIG.day_start), CONFIG.day_start)
@@ -232,30 +234,24 @@ def main():
         print(f"\n--try {spec[2]}: its opening time isn't a 5-minute step in the days planned.")
 
 
-HISTORY_GAP = timedelta(hours=3)  # longest gap in the history to carry the mass across
+HISTORY_GAP = timedelta(hours=3)  # longest the history's last reading may be before now
 
 
 def mass_from_history(path, now, indoor=None):
     """(indoor now, thermal mass now, a line saying so) from a report of the
     hours up to now: the mass follows the report's indoor temperatures
-    (Current Temp plus DM Offset) as thermal.masses does, holding the last
-    reading across gaps up to HISTORY_GAP (it starts again after a longer
-    one), and then the indoor temperature now (the report's last reading
-    unless given) up to now."""
+    (Current Temp plus DM Offset) as thermal.masses does, across gaps up to
+    thermal.MASS_GAP (it starts again after a longer one), and then the indoor
+    temperature now (the report's last reading unless given) up to now."""
     rows = [r for r in load_rows(path, sources=False) if r["dt"] <= now]
     if not rows:
         raise SystemExit(f"{path}: no readings up to {now}")
     if now - rows[-1]["dt"] > HISTORY_GAP:
         raise SystemExit(f"{path}: the last reading is at {rows[-1]['dt']}, more than "
                          f"{HISTORY_GAP.total_seconds() / 3600:.0f} hours before now")
-    m, start = rows[0]["indoor"], rows[0]["dt"]
-    for r0, r1 in zip(rows, rows[1:]):
-        gap = r1["dt"] - r0["dt"]
-        if gap > HISTORY_GAP:
-            m, start = r1["indoor"], r1["dt"]
-            continue
-        for _ in range(round(gap.total_seconds() / 300)):
-            m = thermal.mass_step(m, r0["indoor"])
+    m = thermal.masses(rows)[-1]
+    start = next((r1["dt"] for r0, r1 in zip(rows[::-1][1:], rows[::-1]) if r1["dt"] - r0["dt"] > thermal.MASS_GAP),
+                 rows[0]["dt"])
     t = rows[-1]["indoor"] if indoor is None else indoor
     for _ in range(round((now - rows[-1]["dt"]).total_seconds() / 300)):
         m = thermal.mass_step(m, t)
@@ -295,18 +291,20 @@ def plan_day(model, forecast, start, end, indoor, windows, humidity, title, now,
     print(f"\n{title}: {headline(best_plan, closed_early, windows, len(steps), when, now)}")
     if windows == "open" and not thermal.covers(model, "open", start):
         print("(The model has had no windows-open nights to fit, so it doesn't keep them open overnight. "
-              "Set off_means_open_at_night_from, or record some as [[overrides]] with windows = \"open\", "
+              "Record some in the windows file, set off_means_open_at_night_from, or record some as "
+              "[[overrides]] with windows = \"open\", "
               "and rerun model.py.)")
     shut = results[plans.SHUT][0]
     print(f"HVAC {hvac / 60:.0f} min from {'now' if now else clock(start.time())} to {clock(end.time())} {end:%a}"
           + (f" (keeping the windows closed: {shut / 60:.0f} min)." if best_plan != plans.SHUT else "."))
 
     table(steps, trace, when, lambda k, t, o, dt, is_open: reason(
-        model, steps, k, t, o, dt, is_open, best_plan, closed_early, when, humidity),
-        peak=lambda k, t: left_open(model, steps, k, t, humidity, when))
-    print("\nLeft open: the hottest the house gets with the windows open from that hour (or kept open) "
-          "until they have to close, nothing else running; * where the model is extrapolating, "
-          "beyond the windows-open data.")
+        model, steps, trace, k, t, o, dt, is_open, results, best_plan, closed_early, when, humidity, now),
+        extremes=lambda k, t: left_open(model, steps, k, t, humidity, when))
+    print("\nExtremes if left open: the coolest and warmest the house gets with the windows open from that "
+          "hour (or kept open) until the plan ends, or by day until day_end if the model has had no "
+          "windows-open nights, nothing else running; * where the model is extrapolating, beyond the "
+          "windows-open data.")
 
     if sweep:
         close_sweep(model, steps, indoor, humidity, windows, best_plan, closed_early, when, now, mass,
@@ -323,14 +321,14 @@ def plan_day(model, forecast, start, end, indoor, windows, humidity, title, now,
     return trace[-1][0], "open" if open_at_end else "closed", trace[-1][4], left
 
 
-def table(steps, trace, when, label, peak=None):
+def table(steps, trace, when, label, extremes=None):
     """The hourly table of a traced simulation: each hour the windows could
     change (by day, and in the evening up to bedtime), each hour they're open
     overnight, and each hour the HVAC runs. HVAC is the heating or cooling
-    from that row to the next hour; label(k, t, o, dt, is_open) gives the last
-    column, and peak(k, t), if given, a Left open column before it."""
-    print(f"\n  {'Time':>8}  {'Outdoor':>7}  {'Indoor':>7}  {'HVAC':>11}  "
-          + (f"{'Left open':<17}  " if peak else "") + "Windows")
+    from that row to the next hour; label(k, t, o, dt, is_open) gives the
+    Windows column, and extremes(k, t), if given, an Extremes if left open
+    column after it."""
+    rows = []
     for k, st in enumerate(steps):
         dt = st["dt"]
         if not (k == 0 or dt.minute == 0 or dt.time() in (CONFIG.day_start, CONFIG.day_end)):
@@ -342,27 +340,35 @@ def table(steps, trace, when, label, peak=None):
             continue
         t, is_open = trace[k][:2]
         o = st["outdoor"]
-        print(f"  {when(k):>8}  {o:>5.0f}°F  {t:>5.1f}°F  {runtime(hour, heat, cool):>11}  "
-              + (f"{peak(k, t):<17}  " if peak else "") + label(k, t, o, dt, is_open))
+        rows.append((f"  {when(k):>8}  {o:>5.0f}°F  {t:>5.1f}°F  {runtime(hour, heat, cool):>11}  ",
+                     label(k, t, o, dt, is_open), extremes(k, t) if extremes else ""))
+    width = max([len("Windows"), *(len(r[1]) for r in rows)])
+    print(f"\n  {'Time':>8}  {'Outdoor':>7}  {'Indoor':>7}  {'HVAC':>11}  {'Windows':<{width}}"
+          + ("  Extremes if left open" if extremes else ""))
+    for head, windows, ext in rows:
+        print(f"{head}{windows:<{width}}  {ext}".rstrip() if ext else f"{head}{windows}")
 
 
 def left_open(model, steps, k, t, humidity, when):
-    """The hottest the house gets with the windows open from step k, with the
-    house at t, until they have to close (day_end, or bedtime if the model
-    covers open nights) or the steps end, e.g. '78.2°F at 3:40pm', with a *
-    if the model extrapolates on the way. '' where they can't be open at k."""
+    """The coolest and warmest the house gets with the windows open from step
+    k, with the house at t, until the steps end (day_start: they can't close
+    overnight), or by day until day_end if the model doesn't cover open
+    nights, e.g. '71.9°F at 4am Thu, 74.8°F at 8:20pm', with a * if the model
+    extrapolates on the way. '' where they can't be opened at k."""
     if not (thermal.covers(model, "open", steps[k]["dt"]) and can_change(steps[k]["dt"])):
         return ""
-    hot, at, beyond = t, k, False
+    cold, hot, beyond = (t, k), (t, k), False
     for j in range(k, len(steps)):
         s = steps[j]
-        if j > k and not (thermal.covers(model, "open", s["dt"]) and can_change(s["dt"])):
+        if j > k and not thermal.covers(model, "open", s["dt"]):
             break
         beyond |= not plans.in_open_range(model, t, s["outdoor"])
-        t += thermal.step(model["open"], t, s["outdoor"], 0.0, 0.0, humidity, s["dt"], solar=s["solar"], wind=s["wind"])
-        if t > hot:
-            hot, at = t, j + 1
-    return f"{hot:.1f}°F at {when(at)}" + ("*" if beyond else "")
+        t += thermal.step(thermal.open_at(model, s["dt"]), t, s["outdoor"], 0.0, 0.0, humidity, s["dt"],
+                          solar=s["solar"], wind=s["wind"])
+        cold, hot = min(cold, (t, j + 1)), max(hot, (t, j + 1))
+    if round(cold[0], 1) == round(hot[0], 1):
+        return f"{hot[0]:.1f}°F" + ("*" if beyond else "")
+    return f"{cold[0]:.1f}°F at {when(cold[1])}, {hot[0]:.1f}°F at {when(hot[1])}" + ("*" if beyond else "")
 
 
 def parse_try(s):
@@ -518,13 +524,15 @@ def runtime(steps, heat, cool):
     return ", ".join(parts) or "0 min"
 
 
-def reason(model, steps, k, t, o, dt, is_open, plan, closed_early, when, humidity):
-    """Why the windows are open or closed at step k under the plan."""
-    lo, hi = CONFIG.day_heat, CONFIG.day_cool
-    # Where the house heads with the windows open: outdoor air, sun and other gains.
+def reason(model, steps, trace, k, t, o, dt, is_open, results, plan, closed_early, when, humidity, now=True):
+    """Why the windows are open or closed at step k under the plan, with
+    trace the plan's (simulate's) and results search's; `now` says whether
+    step 0 is the present."""
+    lo, hi = plans.setpoints(dt)
+    # Where the house heads with the windows open: outdoor air, sun, other gains and the thermal mass.
     covered = thermal.covers(model, "open", dt)
-    sw, w = steps[k]["solar"], steps[k]["wind"]
-    warming = covered and thermal.step(model["open"], t, o, 0.0, 0.0, humidity, dt, solar=sw, wind=w) > 0
+    sw, w, m = steps[k]["solar"], steps[k]["wind"], trace[k][4]
+    warming = covered and thermal.step(thermal.open_at(model, dt), t, o, 0.0, 0.0, humidity, dt, m, sw, w) > 0
     why = f"the house {'warming' if warming else 'cooling'} within {lo:.0f}–{hi:.0f}°F"
     if is_open:
         overnight = "" if can_change(dt) else f"; left open overnight"
@@ -538,22 +546,66 @@ def reason(model, steps, k, t, o, dt, is_open, plan, closed_early, when, humidit
         side = "warmer" if o > t else "cooler"
         return (f"closed: {o:.1f}°F outside, {abs(o - t):.0f}°F {side} than the house; "
                 f"beyond the windows-open data ({a:+.0f} to {b:+.0f}°F)")
-    if not plans.harmless(model, t, o, humidity, dt, sw, w):
+    if not plans.harmless(model, t, o, humidity, dt, sw, w, mass=m):
         hour = t
         for s in steps[k:k + 12]:
-            hour += thermal.step(model["open"], hour, s["outdoor"], 0.0, 0.0, humidity, s["dt"],
-                                 solar=s["solar"], wind=s["wind"])
+            hour, m = (hour + thermal.step(thermal.open_at(model, s["dt"]), hour, s["outdoor"], 0.0, 0.0, humidity,
+                                           s["dt"], m, s["solar"], s["wind"]), thermal.mass_step(m, hour))
         return (f"closed: with {o:.1f}°F outside, open windows would take the house past "
                 f"{hi if warming else lo:.0f}°F ({hour:.1f}°F in an hour)")
-    # The next stretch still to come, if any.
+    # They could open: what the plans opening here cost, against this one.
     later = [s for i, s in enumerate(plan) if s is not None and k < plans.closes_at(plan, closed_early, i)]
-    if not later:
-        n = sum(s is not None for s in plan)
-        if n == 0:
-            return f"closed: opening is harmless ({o:.1f}°F outside), but costs more HVAC time"
-        return (f"closed: opening is harmless, but costs more HVAC time than {'its' if n == 1 else 'their'} "
-                f"{n} stretch{'es' if n > 1 else ''} already")
-    return f"closed: opening is harmless, but opening at {when(later[0][0])} costs less"
+    n = sum(s is not None for s in plan)
+    alt = (f"opening at {when(later[0][0])}" if later else "keeping them closed" if n == 0
+           else f"the plan's {'stretch' if n == 1 else f'{n} stretches'}")
+    opening = "opening now" if k == 0 and now else f"opening at {when(k)}"
+    costs = [hvac for p, (hvac, _) in results.items() if any(s is not None and s[0] == k for s in p)]
+    limit = open_limit(model, steps, trace, k, humidity)
+    stuck = f"; left open, at {when(limit[0])} {limit[2]}" if limit and limit[1] else ""
+    # Opened then, why they'd close sooner than the plan's, by day.
+    sooner = (f"; opened {'now' if k == 0 and now else f'at {when(k)}'}, they'd close at {when(limit[0])}, "
+              f"{limit[2]}" if limit and not limit[1] else stuck)
+    if not costs:
+        if limit and not limit[1] and limit[0] - k < plans.MIN_SECOND:
+            return f"closed: {sooner[2:]}, too soon to be worth opening"
+        return f"closed: {alt} costs less{stuck}"
+    if min(costs) == math.inf:
+        return f"closed: {opening} can't last the night{stuck}"
+    extra = (min(costs) - results[plan][0]) / 60
+    if extra >= 0.5:
+        return f"closed: {opening} costs {extra:.0f} min more HVAC than {alt}{stuck}"
+    if extra > -0.5:
+        return f"closed: {opening} is no cheaper than {alt}, which has them open longer{sooner}"
+    return (f"closed: {opening} saves {-extra:.0f} min of HVAC, but {alt} has them open longer "
+            f"(open_windows_worth){sooner}")
+
+
+def open_limit(model, steps, trace, k, humidity):
+    """Where windows opened at step k (the house as trace has it) and left open
+    first can't stay open: (step, whether it's between bedtime and day_start,
+    so they can't close, why), e.g. (36, True, 'beyond the windows-open data,
+    the house 12.4°F warmer than outside'), or None if they can stay open to
+    the end."""
+    t, m = trace[k][0], trace[k][4]
+    for j in range(k, len(steps)):
+        s = steps[j]
+        o, rh = s["outdoor"], s.get("humidity") or humidity
+        stuck = j > k and not can_change(s["dt"])
+        margin = CONFIG.open_range_margin if stuck else 0.0
+        coeffs = thermal.open_at(model, s["dt"])
+        nxt = t + thermal.step(coeffs, t, o, 0.0, 0.0, rh, s["dt"], m, s["solar"], s["wind"])
+        if not plans.harmless(model, t, o, rh, s["dt"], s["solar"], s["wind"], margin, m):
+            if not thermal.covers(model, "open", s["dt"]):
+                cause = "the model has had no windows-open nights to fit"
+            elif not plans.in_open_range(model, t, o, margin):
+                cause = (f"beyond the windows-open data, the house {abs(t - o):.1f}°F "
+                         f"{'warmer' if t > o else 'cooler'} than outside")
+            else:
+                lo, hi = plans.setpoints(s["dt"])
+                cause = f"the house past {hi if nxt > t else lo:.0f}°F"
+            return j, stuck, cause
+        t, m = nxt, thermal.mass_step(m, t)
+    return None
 
 
 def headline(plan, closed_early, windows, n, when, now=True):

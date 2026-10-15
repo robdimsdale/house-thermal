@@ -2,11 +2,15 @@
 which rows had the windows open.
 
 The report is every ecobee download in the reports directory, merged in memory
-(reports.py).
+(reports.py). Which windows were open comes from the windows file where it
+covers the report (load_windows), and before that from the System Setting.
+Where the file covers it, a row also has how many windows were open.
 
 Settings come from config.toml beside this file (copy config.example.toml), or
 the file named by $THERMOSTAT_CONFIG.
 """
+import csv
+import functools
 import os
 import sys
 import tomllib
@@ -17,18 +21,21 @@ import reports
 
 HERE = Path(__file__).resolve().parent
 NO_VALUE = -5002  # ecobee's "no value", in a few columns; treated as missing
+FLOOR_HEIGHTS = {"downstairs": 0, "mid": 0.5, "upstairs": 1}  # [floor_heights] by default
 
 
 # Every setting Config reads: top-level keys, and each table's keys.
 KNOWN = {
-    "reports": None, "model": None, "weather": None, "day_start": None, "day_end": None, "bedtime": None,
+    "reports": None, "model": None, "weather": None, "windows": None, "day_start": None, "day_end": None, "bedtime": None,
     "off_means_open_at_night_from": None,
-    "overrides": {"start", "end", "windows", "hvac"},
+    "overrides": {"start", "end", "windows", "hvac", "data"},
     "setpoints": {"day_cool", "day_heat", "night_cool", "night_heat"},
     "columns": {"heat", "cool", "fan"},
-    "preferences": {"open_windows_worth", "aligned_within"},
+    "preferences": {"open_windows_worth", "aligned_within", "open_range_margin"},
     "comfort": {"bands", "max_indoor", "min_indoor"},
     "sources": {"outdoor", "solar", "wind"},
+    "window_sets": {"day", "night"},
+    "facades": None, "openings": None, "floor_heights": None,  # any keys: validate.ventilation reads them
 }
 
 
@@ -49,7 +56,8 @@ def unknown_settings(c):
 
 class Override:
     """A stretch where you say what the house was doing, over what the report
-    implies: [start, end), and windows ("open" or "closed") and/or hvac ("off"),
+    implies: [start, end), and windows ("open" or "closed"), hvac ("off") and/or
+    data ("bad": the report's readings are wrong, and the rows are left out),
     None where it doesn't say. start and end are dates or local times; a date
     alone as start is that midnight, as end the midnight after, so a range of
     dates includes its last day."""
@@ -65,12 +73,15 @@ class Override:
             raise ValueError(f"an override ends before it starts: {t}")
         self.windows = t.get("windows")
         self.hvac = t.get("hvac")
+        self.data = t.get("data")
         if self.windows not in (None, "open", "closed"):
             raise ValueError(f'an override\'s windows is "open" or "closed": {t}')
         if self.hvac not in (None, "off"):
             raise ValueError(f'an override\'s hvac is "off": {t}')
-        if self.windows is None and self.hvac is None:
-            raise ValueError(f"an override says nothing (no windows or hvac): {t}")
+        if self.data not in (None, "bad"):
+            raise ValueError(f'an override\'s data is "bad": {t}')
+        if self.windows is None and self.hvac is None and self.data is None:
+            raise ValueError(f"an override says nothing (no windows, hvac or data): {t}")
 
     @staticmethod
     def _when(v, end):
@@ -90,6 +101,7 @@ class Config:
         self.reports = HERE / c.get("reports", "data")
         self.model = HERE / c.get("model", "model.json")
         self.weather = HERE / c.get("weather", "weather")
+        self.windows = HERE / c.get("windows", "windows.csv")
         src = c.get("sources", {})
         self.outdoor_source = src.get("outdoor")
         self.solar_source = src.get("solar")
@@ -114,6 +126,9 @@ class Config:
         prefs = c.get("preferences", {})
         self.open_windows_worth = float(prefs.get("open_windows_worth", 10))
         self.aligned_within = float(prefs.get("aligned_within", 30))
+        self.open_range_margin = float(prefs.get("open_range_margin", 2))
+        if self.open_range_margin < 0:
+            raise ValueError(f"preferences.open_range_margin is °F, 0 or more: {self.open_range_margin:g}")
         comfort = c.get("comfort", {})
         h, k = self.day_heat, self.day_cool
         self.bands = sorted(float(b) for b in comfort.get("bands", [h - 4, h - 2, h, k, k + 2, k + 5, k + 8]))
@@ -121,6 +136,18 @@ class Config:
             raise ValueError(f"comfort.bands {self.bands} must include day_heat ({h:g}) and day_cool ({k:g})")
         self.max_indoor = float(comfort["max_indoor"]) if "max_indoor" in comfort else None
         self.min_indoor = float(comfort["min_indoor"]) if "min_indoor" in comfort else None
+        sets = c.get("window_sets", {})
+        self.day_windows = sets.get("day", "all")
+        self.night_windows = sets.get("night", self.day_windows)
+        for name, v in (("day", self.day_windows), ("night", self.night_windows)):
+            if v != "all" and not (isinstance(v, list) and all(isinstance(w, str) for w in v)):
+                raise ValueError(f'window_sets.{name} is "all" or a list of window names: {v!r}')
+        self.facades = {k: float(v) for k, v in c.get("facades", {}).items()}
+        self.openings = c.get("openings", {})
+        self.floor_heights = {k: float(v) for k, v in c.get("floor_heights", FLOOR_HEIGHTS).items()}
+        for floor, h in self.floor_heights.items():
+            if not 0 <= h <= 1:
+                raise ValueError(f"floor_heights.{floor} is from 0 (the lowest floor) to 1 (the top): {h}")
 
 
 def load_config():
@@ -196,24 +223,85 @@ def can_change(dt):
     return t >= CONFIG.day_end or t <= CONFIG.bedtime  # bedtime after midnight
 
 
-def window_state(dt, system_setting, override=None):
+def window_state(dt, system_setting, override=None, recorded=None):
     """'open' or 'closed'.
 
     1. An override that says: what it says, at any hour.
-    2. Outside the day (config day_start..day_end): closed, unless it's on or
-       after off_means_open_at_night_from, when rule 3 applies at night too.
-    3. System Setting "off": open. Turning the system off is the signal that
+    2. The windows file's record (recorded, load_windows), at any hour.
+    3. Outside the day (config day_start..day_end): closed, unless it's on or
+       after off_means_open_at_night_from, when rule 4 applies at night too.
+    4. System Setting "off": open. Turning the system off is the signal that
        the windows are open; the ecobee schedule alone doesn't say.
-    4. Otherwise closed.
+    5. Otherwise closed.
     """
     if override is not None:
         return override
+    if recorded is not None:
+        return recorded
     night_signal = CONFIG.off_means_open_at_night_from is not None and dt.date() >= CONFIG.off_means_open_at_night_from
     if not is_daytime(dt) and not night_signal:
         return "closed"
     if system_setting == "off":
         return "open"
     return "closed"
+
+
+OPEN_SHARE = 0.5  # a 5-minute row is open if any window was for at least this share of it
+
+
+def load_windows(path=None):
+    """{local time: ('open' or 'closed', windows open)} for each 5-minute row
+    the windows file (config windows) records, {} if there's no file. It's
+    a CSV, e.g. exported from Home Assistant's window toggles: time (unix seconds, the
+    row's start) and windows_open, the share of the row any window was open,
+    then the same for each window. Windows open is the sum of those shares:
+    how many windows were open, on average over the row. Rows with
+    windows_open empty are left out."""
+    path = Path(path or CONFIG.windows)
+    if not path.exists():
+        return {}
+    out = {}
+    with open(path, newline="") as f:
+        for r in csv.DictReader(f):
+            if not r["windows_open"]:
+                continue
+            n = sum(float(v or 0) for k, v in r.items() if k not in ("time", "windows_open"))
+            out[datetime.fromtimestamp(int(r["time"]))] = ("open" if float(r["windows_open"]) >= OPEN_SHARE else "closed", n)
+    return out
+
+
+@functools.cache
+def window_names(path=None):
+    """The windows the windows file records, in its order ([] without one)."""
+    path = Path(path or CONFIG.windows)
+    if not path.exists():
+        return []
+    with open(path, newline="") as f:
+        return [k for k in next(csv.reader(f), []) if k not in ("time", "windows_open")]
+
+
+@functools.cache
+def window_set(which):
+    """How many windows window_sets' "day" or "night" set opens: "all" is every
+    window the windows file records. None without a windows file."""
+    names = window_names()
+    if not names:
+        return None
+    v = CONFIG.day_windows if which == "day" else CONFIG.night_windows
+    if v == "all":
+        return len(names)
+    unknown = set(v) - set(names)
+    if unknown:
+        sys.exit(f"config.toml window_sets.{which}: {', '.join(sorted(unknown))} isn't in {CONFIG.windows.name}; "
+                 f"it has {', '.join(names)}")
+    return len(v)
+
+
+def planned_windows(dt):
+    """How many windows a plan has open at dt when it has them open: the
+    night set from bedtime to day_start, when nobody opens or closes them,
+    otherwise the day set (window_set)."""
+    return window_set("day" if can_change(dt) else "night")
 
 
 # ── Overrides ────────────────────────────────────────────────────────────────
@@ -226,6 +314,11 @@ def overridden(dt):
             windows = o.windows or windows
             hvac = o.hvac or hvac
     return windows, hvac
+
+
+def bad_data(dt):
+    """Whether an override says the report's readings at dt are wrong."""
+    return any(o.data == "bad" and o.covers(dt) for o in CONFIG.overrides)
 
 
 # ── Parsed rows ──────────────────────────────────────────────────────────────
@@ -273,20 +366,27 @@ def load_rows(path=None, sources=True):
     """The report's rows parsed for the model, in the report's order: dicts of dt,
     indoor (Current Temp plus DM Offset), dm_offset, rooms (room_temps), outdoor
     (or the [sources] outdoor's), solar, wind (add_weather), heat_sec, cool_sec, fan_sec, humidity, the set temps and
-    system columns, window, windows_override, hvac_off and overridden. Where an
+    system columns, window (window_state), open_windows (load_windows' windows
+    open, or None where the file doesn't say), windows_override, hvac_off and overridden. Where an
     override says hvac "off" the runtimes are 0: the thermostat reported them,
     but nothing ran. windows_override is what an override says of the windows
     ("open", "closed" or None), and overridden is whether an override covers
-    the row. Gaps in outdoor
+    the row. Rows an override says have bad data are left out. Gaps in outdoor
     temperature up to OUTDOOR_FILL are interpolated (fill_outdoor); rows still
     without indoor or outdoor temperature are left out. Runtimes default to 0
     and humidity to None. With sources False, the [sources] are left out:
-    ecobee's outdoor temperature, and no solar or wind."""
+    ecobee's outdoor temperature, and no solar or wind. From the windows
+    file's first row on, rows it doesn't record, and rows it says were open
+    while the HVAC ran (the model has no HVAC with the windows open), are
+    counted in a warning."""
     rows = []
+    recorded = load_windows()
+    since = min(recorded, default=None)
+    unrecorded, ran_open = [], []
     for raw in load_report(path):
         dt = row_time(raw)
         shown = num(raw.get("Current Temp (F)"))
-        if dt is None or shown is None:
+        if dt is None or shown is None or bad_data(dt):
             continue
         # Current Temp is shown with ecobee's DM Offset taken off; adding it
         # back gives the sensors' blend, which always lies within the room
@@ -296,7 +396,13 @@ def load_rows(path=None, sources=True):
         system_setting = raw.get("System Setting", "").strip()
         windows, hvac = overridden(dt)
         off = hvac == "off"
-        window = window_state(dt, system_setting, windows)
+        rec, n_open = recorded.get(dt, (None, None))
+        window = window_state(dt, system_setting, windows, rec)
+        if since is not None and dt >= since and windows is None:
+            if rec is None:
+                unrecorded.append(dt)
+            elif rec == "open" and not off and (num(raw.get(CONFIG.heat_col)) or num(raw.get(CONFIG.cool_col))):
+                ran_open.append(dt)
         rows.append({
             "dt": dt,
             "indoor": indoor,
@@ -315,10 +421,19 @@ def load_rows(path=None, sources=True):
             "system_mode": raw.get("System Mode", "").strip(),
             "program_mode": raw.get("Program Mode", "").strip(),
             "window": window,
+            "open_windows": n_open,
             "windows_override": windows,
             "hvac_off": off,
             "overridden": windows is not None or off,
         })
+    if unrecorded:
+        print(f"warning: {CONFIG.windows.name} doesn't record {len(unrecorded)} rows from {since:%Y-%m-%d %H:%M} on "
+              f"({unrecorded[0]:%Y-%m-%d %H:%M} to {unrecorded[-1]:%Y-%m-%d %H:%M}), so the System Setting says "
+              f"there; export the windows file again", file=sys.stderr)
+    if ran_open:
+        print(f"warning: {CONFIG.windows.name} says the windows were open in {len(ran_open)} rows where the HVAC ran "
+              f"({ran_open[0]:%Y-%m-%d %H:%M} to {ran_open[-1]:%Y-%m-%d %H:%M}); the model takes them as open "
+              f"with no HVAC", file=sys.stderr)
     fill_outdoor(rows)
     if sources:
         add_weather(rows)

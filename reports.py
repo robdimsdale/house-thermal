@@ -6,10 +6,16 @@ remote sensors), so files are merged by column name rather than concatenated:
 each row has every column from every file, empty where a file doesn't have it.
 
 Files may overlap, e.g. a month downloaded partway through its last day plus
-that day downloaded again later. For a timestamp in more than one file, the
-values are merged: empty values are filled from the other file, and values both
-files have must agree (the earlier file's are kept, and the disagreement is a
-problem).
+that day downloaded again later. A download taken partway through a day ends in
+rows ecobee hasn't finished: past the last interval with a runtime, it carries
+the temperatures forward with no runtimes, then leaves them empty. Those
+trailing rows are dropped (a later download has them). For a timestamp in more
+than one file, the values are merged: empty values are filled from the other
+file, and where both files have a value the file ending later wins, being the
+later download: ecobee revises its data afterwards, re-aggregating readings and
+cycles between neighbouring intervals (a fraction of a degree indoors and
+seconds of runtime, the day's total about the same). The revisions are counted
+in a note.
 
 Rows stay in each file's order, which is the thermostat's: ecobee reports local
 time, so daylight saving shows up as one missing hour in spring and one
@@ -68,6 +74,18 @@ def read_file(path):
     return meta, [h for h in header if h], rows
 
 
+def finished(rows, header):
+    """How many of a download's rows are finished: up to the last with a
+    runtime (a "(sec)" column); all of them if it has no runtime columns."""
+    runtimes = [h for h in header if h.endswith("(sec)")]
+    if not runtimes:
+        return len(rows)
+    for i in range(len(rows), 0, -1):
+        if any(rows[i - 1].get(h, "") != "" for h in runtimes):
+            return i
+    return 0
+
+
 def merge(paths):
     """Every file's rows, merged; see the module docstring."""
     m = Merged(rows=[], stamps=[], header=[], files=[])
@@ -92,36 +110,54 @@ def merge(paths):
             m.problems.append(f"{path.name}: starts {stamps[0]}, header says {start}")
         if stamps[-1] != datetime.combine(end, datetime.min.time()) + timedelta(days=1) - STEP:
             m.problems.append(f"{path.name}: ends {stamps[-1]}, header says {end}")
-        loaded.append((start, end, path, list(zip(stamps, rows))))
+        kept = finished(rows, file_header)
+        if kept < len(rows):
+            m.notes.append(f"{path.name}: dropping {len(rows) - kept} unfinished rows from {stamps[kept]} on")
+        loaded.append((start, end, path, list(zip(stamps[:kept], rows[:kept]))))
 
     loaded.sort(key=lambda f: (f[0], f[1]))
     index = {}  # timestamp: position in m.rows, for merging overlapping files
+    ends = {}   # timestamp: {column: end date of the file its value came from}
     covered_to = None
     for start, end, path, rows in loaded:
         if covered_to and start > covered_to + timedelta(days=1):
             m.problems.append(f"no file covers {covered_to + timedelta(days=1)} to {start - timedelta(days=1)}")
         last = m.stamps[-1] if m.stamps else None
-        overlapped = filled = 0
+        overlapped = filled = revised = revised_rows = kept_older = 0
         for stamp, row in rows:
             if last is None or stamp > last:
                 index[stamp] = len(m.rows)
                 m.rows.append(row)
                 m.stamps.append(stamp)
+                ends[stamp] = dict.fromkeys(row, end)
                 continue
             if stamp not in index:
                 m.problems.append(f"{path.name}: {stamp} is out of order")
                 continue
             overlapped += 1
-            existing = m.rows[index[stamp]]
+            existing, source = m.rows[index[stamp]], ends[stamp]
+            row_revised = False
             for col, v in row.items():
                 if v == "":
                     continue
                 if existing.get(col, "") == "":
                     existing[col] = v
+                    source[col] = end
                     filled += 1
                 elif existing[col] != v:
-                    m.problems.append(f"{path.name}: {stamp} {col} is {v!r}, another file has {existing[col]!r}")
+                    if end >= source[col]:
+                        existing[col] = v
+                        source[col] = end
+                        revised += 1
+                        row_revised = True
+                    else:
+                        kept_older += 1
+            revised_rows += row_revised
         if overlapped:
             m.notes.append(f"{path.name} overlaps earlier files for {overlapped} rows, filling {filled} empty values")
+        if revised:
+            m.notes.append(f"{path.name} revises {revised} values in {revised_rows} rows of earlier files")
+        if kept_older:
+            m.notes.append(f"{path.name} differs in {kept_older} values from files ending later, which are kept")
         covered_to = max(covered_to or end, end)
     return m
