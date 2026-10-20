@@ -36,6 +36,7 @@ KNOWN = {
     "sources": {"outdoor", "solar", "wind"},
     "window_sets": {"day", "night"},
     "facades": None, "openings": None, "floor_heights": None,  # any keys: validate.ventilation reads them
+    "sensors": None, "floors": None,  # any keys: sensor and floor names
 }
 
 
@@ -148,6 +149,30 @@ class Config:
         for floor, h in self.floor_heights.items():
             if not 0 <= h <= 1:
                 raise ValueError(f"floor_heights.{floor} is from 0 (the lowest floor) to 1 (the top): {h}")
+        self.sensors = None
+        if "sensors" in c:
+            self.sensors = {}
+            for name, cols in c["sensors"].items():
+                cols = [cols] if isinstance(cols, str) else cols
+                if not (isinstance(cols, list) and cols and all(isinstance(col, str) for col in cols)):
+                    raise ValueError(f"sensors.{name} is a column name or a list of them: {cols!r}")
+                self.sensors[name] = cols
+        self.floors = None
+        if "floors" in c:
+            self.floors = {}
+            seen = set()
+            for floor, names in c["floors"].items():
+                if not (isinstance(names, list) and names and all(isinstance(n, str) for n in names)):
+                    raise ValueError(f"floors.{floor} is a list of sensor names: {names!r}")
+                if self.sensors is not None and set(names) - set(self.sensors):
+                    raise ValueError(f"floors.{floor}: {', '.join(sorted(set(names) - set(self.sensors)))} "
+                                     f"isn't in [sensors]")
+                if seen & set(names):
+                    raise ValueError(f"floors.{floor}: {', '.join(sorted(seen & set(names)))} is on another floor too")
+                seen |= set(names)
+                self.floors[floor] = names
+            if not self.floors:
+                raise ValueError("[floors] names no floors")
 
 
 def load_config():
@@ -325,21 +350,19 @@ def bad_data(dt):
 
 OUTDOOR_FILL = timedelta(hours=3)  # longest gap in outdoor temperature to interpolate across
 
-# The temperature sensors in the report, by the name used here: each one's
-# columns, under the names it has had (if renamed in the ecobee app).
-ROOMS = {
-    "Thermostat": ["Thermostat Temperature (F)"],
-    "Bedroom": ["Bedroom (F)"],
-    "Office": ["Office (F)", "Study (F)"],
-    "Kitchen": ["Kitchen (F)"],
-    "Living room": ["Living Room (F)"],
-}
+# The report's columns that are temperatures but not a sensor's.
+NOT_SENSORS = {"Current Temp (F)", "Outdoor Temp (F)", "Cool Set Temp (F)", "Heat Set Temp (F)"}
+THERMOSTAT_COLUMN = "Thermostat Temperature (F)"  # the thermostat's own sensor
 
 
 def room_temps(raw):
-    """Each of ROOMS' temperatures in a report row, None where it's missing."""
+    """Each sensor's temperature in a report row, None where it's missing: the
+    config's [sensors], each the first of its columns with a reading, or
+    without it, every other column in °F, named by the column without " (F)"."""
+    if CONFIG.sensors is None:
+        return {c[:-4]: num(v) for c, v in raw.items() if c and c.endswith(" (F)") and c not in NOT_SENSORS}
     out = {}
-    for room, cols in ROOMS.items():
+    for room, cols in CONFIG.sensors.items():
         out[room] = next((v for v in (num(raw.get(c)) for c in cols) if v is not None), None)
     return out
 
@@ -364,7 +387,8 @@ def fill_outdoor(rows):
 
 def load_rows(path=None, sources=True):
     """The report's rows parsed for the model, in the report's order: dicts of dt,
-    indoor (Current Temp plus DM Offset), dm_offset, rooms (room_temps), outdoor
+    indoor (Current Temp plus DM Offset), dm_offset, rooms (room_temps),
+    thermostat_temp (the thermostat's own sensor), outdoor
     (or the [sources] outdoor's), solar, wind (add_weather), heat_sec, cool_sec, fan_sec, humidity, the set temps and
     system columns, window (window_state), open_windows (load_windows' windows
     open, or None where the file doesn't say), windows_override, hvac_off and overridden. Where an
@@ -408,6 +432,7 @@ def load_rows(path=None, sources=True):
             "indoor": indoor,
             "dm_offset": dm_offset,
             "rooms": room_temps(raw),
+            "thermostat_temp": num(raw.get(THERMOSTAT_COLUMN)),
             "outdoor": num(raw.get("Outdoor Temp (F)")),
             "heat_sec": 0.0 if off else num(raw.get(CONFIG.heat_col)) or 0.0,
             "cool_sec": 0.0 if off else num(raw.get(CONFIG.cool_col)) or 0.0,

@@ -62,6 +62,24 @@ bedtime = "22:00"
 # first = 0.5
 # second = 1
 
+# The report's temperature sensors (the thermostat's own and its remote
+# sensors), for rooms.py: a name of your choosing for each, and its column in
+# the report, or a list of the columns it has had if you renamed it in the
+# ecobee app. Leave out for the sensors in the latest download, named as in
+# the report without " (F)".
+# [sensors]
+# "Thermostat" = "Thermostat Temperature (F)"
+# "Bedroom" = ["Bedroom (F)", "Office (F)"]  # renamed from Office
+# "Kitchen" = "Kitchen (F)"
+
+# Which floor each sensor is on, by the names in [sensors] (or in the report,
+# without it), for rooms.py's floors variant: a zone per floor, coupled to the
+# others. Leave out for one zone, the whole house. Sensors on no floor are
+# left out of the floors.
+# [floors]
+# upstairs = ["Thermostat", "Bedroom"]
+# downstairs = ["Kitchen"]
+
 [setpoints]
 # The range you're comfortable in during the day: the thermostat holds it
 # while the windows are closed, and hindsight.py and predict.py close open
