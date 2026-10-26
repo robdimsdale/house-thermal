@@ -43,7 +43,7 @@ import numpy as np
 
 import thermal
 import weather
-from common import CONFIG, load_rows, window_names
+from common import CONFIG, load_rows, load_window_shares, window_names
 
 HORIZONS = (12, 36, 72)  # 5-minute steps: 1, 3 and 6 hours
 VARIANTS = {
@@ -129,12 +129,7 @@ def main():
         raise SystemExit(f"no weather source {wind} for wind direction; there are {', '.join(sorted(sources))}")
     weather.attach(rows, {wind: sources[wind]})
 
-    # Each window's share of each recorded row, from the windows file.
-    import csv
-    from datetime import datetime
-    with open(CONFIG.windows, newline="") as f:
-        shares = {datetime.fromtimestamp(int(r["time"])): {n: float(r[n] or 0) for n in names}
-                  for r in csv.DictReader(f) if r["windows_open"]}
+    shares = load_window_shares()
 
     full = thermal.fit(rows, thermal.default_form())
     if "vent" not in full:

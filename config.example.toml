@@ -80,6 +80,14 @@ bedtime = "22:00"
 # upstairs = ["Thermostat", "Bedroom"]
 # downstairs = ["Kitchen"]
 
+# When each room's door is closed, every day ("HH:MM-HH:MM", across midnight
+# if the second time is earlier), by the names in [sensors], for rooms.py's
+# doors option: a closed door cuts a room off from the rest of the house.
+# Rooms not listed have their door open. A stretch that differs goes in
+# [[overrides]] (below) as doors = { "Bedroom" = "closed" }.
+# [doors]
+# "Bedroom" = "21:00-06:30"
+
 [setpoints]
 # The range you're comfortable in during the day: the thermostat holds it
 # while the windows are closed, and hindsight.py and predict.py close open
@@ -150,3 +158,8 @@ windows = "closed"  # away, system off
 # end = "2024-08-16 12:00"
 # windows = "open"  # blower motor failed; windows open day and night
 # hvac = "off"
+
+# [[overrides]]
+# start = "2024-09-02"
+# end = "2024-09-05"
+# doors = { "Kitchen" = "closed" }  # guests; door shut day and night

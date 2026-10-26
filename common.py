@@ -28,7 +28,7 @@ FLOOR_HEIGHTS = {"downstairs": 0, "mid": 0.5, "upstairs": 1}  # [floor_heights] 
 KNOWN = {
     "reports": None, "model": None, "weather": None, "windows": None, "day_start": None, "day_end": None, "bedtime": None,
     "off_means_open_at_night_from": None,
-    "overrides": {"start", "end", "windows", "hvac", "data"},
+    "overrides": {"start", "end", "windows", "hvac", "data", "doors"},
     "setpoints": {"day_cool", "day_heat", "night_cool", "night_heat"},
     "columns": {"heat", "cool", "fan"},
     "preferences": {"open_windows_worth", "aligned_within", "open_range_margin"},
@@ -36,7 +36,7 @@ KNOWN = {
     "sources": {"outdoor", "solar", "wind"},
     "window_sets": {"day", "night"},
     "facades": None, "openings": None, "floor_heights": None,  # any keys: validate.ventilation reads them
-    "sensors": None, "floors": None,  # any keys: sensor and floor names
+    "sensors": None, "floors": None, "doors": None,  # any keys: sensor and floor names
 }
 
 
@@ -57,9 +57,10 @@ def unknown_settings(c):
 
 class Override:
     """A stretch where you say what the house was doing, over what the report
-    implies: [start, end), and windows ("open" or "closed"), hvac ("off") and/or
-    data ("bad": the report's readings are wrong, and the rows are left out),
-    None where it doesn't say. start and end are dates or local times; a date
+    implies: [start, end), and windows ("open" or "closed"), hvac ("off"),
+    data ("bad": the report's readings are wrong, and the rows are left out)
+    and/or doors ({room: "open" or "closed"}, over [doors]' schedule), None
+    (or {}) where it doesn't say. start and end are dates or local times; a date
     alone as start is that midnight, as end the midnight after, so a range of
     dates includes its last day."""
 
@@ -75,14 +76,17 @@ class Override:
         self.windows = t.get("windows")
         self.hvac = t.get("hvac")
         self.data = t.get("data")
+        self.doors = t.get("doors", {})
         if self.windows not in (None, "open", "closed"):
             raise ValueError(f'an override\'s windows is "open" or "closed": {t}')
         if self.hvac not in (None, "off"):
             raise ValueError(f'an override\'s hvac is "off": {t}')
         if self.data not in (None, "bad"):
             raise ValueError(f'an override\'s data is "bad": {t}')
-        if self.windows is None and self.hvac is None and self.data is None:
-            raise ValueError(f"an override says nothing (no windows, hvac or data): {t}")
+        if not (isinstance(self.doors, dict) and all(v in ("open", "closed") for v in self.doors.values())):
+            raise ValueError(f'an override\'s doors is a table of room = "open" or "closed": {t}')
+        if self.windows is None and self.hvac is None and self.data is None and not self.doors:
+            raise ValueError(f"an override says nothing (no windows, hvac, data or doors): {t}")
 
     @staticmethod
     def _when(v, end):
@@ -173,6 +177,15 @@ class Config:
                 self.floors[floor] = names
             if not self.floors:
                 raise ValueError("[floors] names no floors")
+        self.doors = {}
+        for room, span in c.get("doors", {}).items():
+            try:
+                a, b = (time.fromisoformat(x.strip()) for x in span.split("-"))
+            except (AttributeError, ValueError):
+                raise ValueError(f'doors.{room} is when its door is closed each day, "HH:MM-HH:MM": {span!r}') from None
+            if self.sensors is not None and room not in self.sensors:
+                raise ValueError(f"doors.{room} isn't in [sensors]")
+            self.doors[room] = (a, b)
 
 
 def load_config():
@@ -295,6 +308,18 @@ def load_windows(path=None):
     return out
 
 
+def load_window_shares(path=None):
+    """{local time: {window: share of the row it was open}} for each row the
+    windows file records, as load_windows reads it; {} if there's no file."""
+    path = Path(path or CONFIG.windows)
+    if not path.exists():
+        return {}
+    names = window_names(path)
+    with open(path, newline="") as f:
+        return {datetime.fromtimestamp(int(r["time"])): {n: float(r[n] or 0) for n in names}
+                for r in csv.DictReader(f) if r["windows_open"]}
+
+
 @functools.cache
 def window_names(path=None):
     """The windows the windows file records, in its order ([] without one)."""
@@ -339,6 +364,23 @@ def overridden(dt):
             windows = o.windows or windows
             hvac = o.hvac or hvac
     return windows, hvac
+
+
+def door_closed(room, dt):
+    """Whether room's door was closed at dt: the last override covering dt
+    that says, else [doors]' daily schedule (from its first time up to its
+    second, across midnight if that's earlier), else open."""
+    state = None
+    for o in CONFIG.overrides:
+        if room in o.doors and o.covers(dt):
+            state = o.doors[room]
+    if state is not None:
+        return state == "closed"
+    if room not in CONFIG.doors:
+        return False
+    a, b = CONFIG.doors[room]
+    t = dt.time()
+    return a <= t < b if a < b else t >= a or t < b
 
 
 def bad_data(dt):
@@ -469,7 +511,8 @@ def add_weather(rows):
     """With [sources] in the config, the outdoor temperature, solar
     (irradiance, W/m²) and wind (mph) from those weather sources (weather.py)
     in place of ecobee's outdoor temperature and None. A row without the
-    outdoor source's temperature has none, and is left out."""
+    outdoor source's temperature has none, and is left out; those that had
+    ecobee's are counted in a warning."""
     names = {CONFIG.outdoor_source, CONFIG.solar_source, CONFIG.wind_source} - {None}
     if not names:
         return
@@ -479,12 +522,19 @@ def add_weather(rows):
         sys.exit(f"config.toml [sources]: no weather source {', '.join(sorted(names - set(sources)))} in "
                  f"{CONFIG.weather}; there are {', '.join(sorted(sources)) or 'none'}")
     weather.attach(rows, {n: sources[n] for n in names})
+    missing = []
     for r in rows:
         w = r.pop("weather")
         r["ecobee_outdoor"] = r["outdoor"]
         if CONFIG.outdoor_source:
             r["outdoor"] = w[CONFIG.outdoor_source].get("temp")
+            if r["outdoor"] is None and r["ecobee_outdoor"] is not None:
+                missing.append(r["dt"])
         if CONFIG.solar_source:
             r["solar"] = w[CONFIG.solar_source].get("solar")
         if CONFIG.wind_source:
             r["wind"] = w[CONFIG.wind_source].get("wind")
+    if missing:
+        print(f"warning: {CONFIG.outdoor_source} has no outdoor temperature for {len(missing)} rows "
+              f"({missing[0]:%Y-%m-%d %H:%M} to {missing[-1]:%Y-%m-%d %H:%M}), so they're left out; refresh "
+              f"{CONFIG.weather.name}/ (the README's downloads)", file=sys.stderr)

@@ -300,7 +300,7 @@ def plan_day(model, forecast, start, end, indoor, windows, humidity, title, now,
 
     table(steps, trace, when, lambda k, t, o, dt, is_open: reason(
         model, steps, trace, k, t, o, dt, is_open, results, best_plan, closed_early, when, humidity, now),
-        extremes=lambda k, t: left_open(model, steps, k, t, humidity, when))
+        extremes=lambda k, t: left_open(model, steps, k, t, trace[k][4], humidity, when))
     print("\nExtremes if left open: the coolest and warmest the house gets with the windows open from that "
           "hour (or kept open) until the plan ends, or by day until day_end if the model has had no "
           "windows-open nights, nothing else running; * where the model is extrapolating, beyond the "
@@ -349,12 +349,13 @@ def table(steps, trace, when, label, extremes=None):
         print(f"{head}{windows:<{width}}  {ext}".rstrip() if ext else f"{head}{windows}")
 
 
-def left_open(model, steps, k, t, humidity, when):
+def left_open(model, steps, k, t, m, humidity, when):
     """The coolest and warmest the house gets with the windows open from step
-    k, with the house at t, until the steps end (day_start: they can't close
-    overnight), or by day until day_end if the model doesn't cover open
-    nights, e.g. '71.9°F at 4am Thu, 74.8°F at 8:20pm', with a * if the model
-    extrapolates on the way. '' where they can't be opened at k."""
+    k, with the house at t and the thermal mass at m, until the steps end
+    (day_start: they can't close overnight), or by day until day_end if the
+    model doesn't cover open nights, e.g. '71.9°F at 4am Thu, 74.8°F at
+    8:20pm', with a * if the model extrapolates on the way. '' where they
+    can't be opened at k."""
     if not (thermal.covers(model, "open", steps[k]["dt"]) and can_change(steps[k]["dt"])):
         return ""
     cold, hot, beyond = (t, k), (t, k), False
@@ -363,8 +364,8 @@ def left_open(model, steps, k, t, humidity, when):
         if j > k and not thermal.covers(model, "open", s["dt"]):
             break
         beyond |= not plans.in_open_range(model, t, s["outdoor"])
-        t += thermal.step(thermal.open_at(model, s["dt"]), t, s["outdoor"], 0.0, 0.0, humidity, s["dt"],
-                          solar=s["solar"], wind=s["wind"])
+        t, m = (t + thermal.step(thermal.open_at(model, s["dt"]), t, s["outdoor"], 0.0, 0.0, humidity, s["dt"],
+                                 m, s["solar"], s["wind"]), thermal.mass_step(m, t))
         cold, hot = min(cold, (t, j + 1)), max(hot, (t, j + 1))
     if round(cold[0], 1) == round(hot[0], 1):
         return f"{hot[0]:.1f}°F" + ("*" if beyond else "")
