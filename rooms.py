@@ -55,6 +55,17 @@ house, so the fit stays least squares:
     crawl=H     k_crawl (C − T_room): a crawlspace or the ground under the
                 house, C the outdoor temperature smoothed with time constant H
 
+The thermal mass (k_mass, following each room with thermal.MASS_TAU) can be
+changed too, its time constants fixed so the fit stays least squares:
+
+    mass_tau=H  the mass follows its room with time constant H hours
+    mass_out=H  the mass also follows the outdoors with time constant H, so
+                it sits between the rooms and outside, as the walls, roof
+                and floors do
+    mass_sun=G  with mass_out and a solar source: the mass's outdoor side is
+                the outdoor temperature plus G °F per kW/m² of sun (a
+                sol-air temperature)
+
 and one-temp is the same model of the house average alone (no k_house).
 
 With the windows open, a variant fits its own windows-open regime to the
@@ -102,7 +113,8 @@ compared on the same hours.
 A variant is written as words: rooms, floors or one-temp, then any of
 outdoor=SOURCE, solar=SOURCE, wind=SOURCE, latent, open=seasonal|hourly|constant
 (the windows-open gains), free (k_house may go negative), reading,
-envelope=H, crawl=H, vent or vent=floor, and doors (rooms only). By
+envelope=H, crawl=H, mass_tau=H, mass_out=H, mass_sun=G, vent or vent=floor,
+and doors (rooms only). By
 default, one-temp, rooms and (with [floors]) floors and floors reading, with
 the config's [sources]. e.g.
 
@@ -127,7 +139,6 @@ GROUPS = ("open", "closed", "closed, drifting", "evening", "evening, open", "nig
 EVENING = range(16, 21)  # hours a start counts as evening
 VENTS = ("all", "floor")
 LATENT_BASE = 55.0  # °F dew point
-TAU = 12 * thermal.MASS_TAU
 
 OPEN_GAINS = {  # the windows-open regime's gain terms, besides drift toward outdoors
     "seasonal": thermal.regime_terms(thermal.DEFAULT_FORM, "open"),
@@ -185,7 +196,7 @@ class Variant:
         self.kind = words[0]
         opts = dict(w.split("=", 1) if "=" in w else (w, True) for w in words[1:])
         unknown = set(opts) - {"outdoor", "solar", "wind", "latent", "open", "free", "reading", "envelope", "crawl",
-                               "vent", "doors"}
+                               "vent", "doors", "mass_tau", "mass_out", "mass_sun"}
         if unknown:
             raise SystemExit(f"{spec!r}: unknown {', '.join(sorted(unknown))}")
         self.outdoor = opts.get("outdoor", "ecobee")
@@ -200,6 +211,11 @@ class Variant:
         if self.vent not in (None, *VENTS):
             raise SystemExit(f"{spec!r}: vent is vent or vent=floor")
         self.doors = bool(opts.get("doors"))
+        self.tau_in = 12 * float(opts.get("mass_tau", thermal.MASS_TAU))  # intervals
+        self.tau_out = 12 * float(opts["mass_out"]) if "mass_out" in opts else None
+        self.mass_sun = float(opts.get("mass_sun", 0.0))  # °F per kW/m² on the mass's outdoor side
+        if self.mass_sun and not (self.tau_out and self.solar):
+            raise SystemExit(f"{spec!r}: mass_sun needs mass_out and solar")
         if self.doors and self.kind != "rooms":
             raise SystemExit(f"{spec!r}: doors is for rooms, whose sensors have doors")
         self.extras = ((["solar_am", "solar_pm"] if self.solar else []) + (["wind_vent"] if self.wind else [])
@@ -361,15 +377,35 @@ def house_rows(rows, variants, house, shares=None):
     return out
 
 
+def mass_drive(v, r):
+    """The outdoor side's temperature for the mass in row r, with mass_out:
+    the outdoor temperature, plus mass_sun × irradiance (a sol-air
+    temperature). None where the row lacks it."""
+    try:
+        o, s, _ = v.inputs(r)
+    except KeyError:
+        return None
+    return None if o is None else o + v.mass_sun * s
+
+
+def mass_step(v, m, T, drive):
+    """The mass after one interval: toward the room (mass_tau), and with
+    mass_out toward the outdoor side too."""
+    m = m + (T - m) / v.tau_in
+    if v.tau_out and drive is not None:
+        m = m + (drive - m) / v.tau_out
+    return m
+
+
 def masses(rows, v):
     """Each room's thermal mass at each row, as thermal.masses does for one
-    temperature."""
+    temperature, with mass_out coupled to the outdoors as well."""
     out = []
     for i, r in enumerate(rows):
         if i == 0 or not 250 <= (r["dt"] - rows[i - 1]["dt"]).total_seconds() <= 350:
             m = v.T(r).copy()
         else:
-            m = m + (v.T(rows[i - 1]) - m) / TAU
+            m = mass_step(v, m, v.T(rows[i - 1]), mass_drive(v, rows[i - 1]))
         out.append(m)
     return out
 
@@ -532,6 +568,8 @@ class Compiled:
         self.c = np.zeros((len(rows), R))
         env, _, crawl = (np.array(x)[:, None] for x in zip(*(v.slow(r) for r in rows)))
         self.o = np.array([v.inputs(r)[0] for r in rows])[:, None]
+        self.v = v
+        self.drive = [mass_drive(v, r) for r in rows]
         w = np.array([v.inputs(r)[2] for r in rows])[:, None]
         day = np.array([is_daytime(r["dt"]) for r in rows])[:, None]
         shut = np.array([v.closed(r) for r in rows]) if v.doors else np.zeros((len(rows), R), dtype=bool)
@@ -571,7 +609,7 @@ class Compiled:
         out = []
         for k in range(i, i + steps):
             T, M = (T + self.b[k] + self.a[k] * (self.o[k] - T) - self.c[k] * T + self.k_mass[k] * (M - T)
-                    + self.k_house[k] * (T.mean() - T)), M + (T - M) / TAU
+                    + self.k_house[k] * (T.mean() - T)), mass_step(self.v, M, T, self.drive[k])
             out.append(T)
         return out
 
