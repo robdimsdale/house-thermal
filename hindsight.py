@@ -183,11 +183,11 @@ def main():
         actual = sum(r["heat_sec"] + r["cool_sec"] for r in day_rows)
         you_open = [r["window"] == "open" for r in day_rows]
         trace = []
-        yours, _ = plans.simulate(model, day_rows, day_rows[0]["indoor"], lambda k: 0 if you_open[k] else None,
+        yours, *_ = plans.simulate(model, day_rows, day_rows[0]["indoor"], lambda k: 0 if you_open[k] else None,
                                   humidity, rules=False, trace=trace, mass=mass[i0])
         results = plans.search(model, day_rows, day_rows[0]["indoor"], humidity, mass=mass[i0])
         best_plan = plans.best(results)
-        best, closed_early = results[best_plan]
+        best, closed_early, *_ = results[best_plan]
         verdict = timing(you_open, best_plan, closed_early)
         verdicts.update(verdict.split(", ") if verdict else ["didn't open"])
         comfort_text = comfort(day_rows, trace)

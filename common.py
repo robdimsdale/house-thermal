@@ -31,7 +31,7 @@ KNOWN = {
     "overrides": {"start", "end", "windows", "hvac", "data", "doors"},
     "setpoints": {"day_cool", "day_heat", "night_cool", "night_heat"},
     "columns": {"heat", "cool", "fan"},
-    "preferences": {"open_windows_worth", "aligned_within", "open_range_margin"},
+    "preferences": {"open_windows_worth", "aligned_within", "open_range_margin", "discomfort_worth"},
     "comfort": {"bands", "max_indoor", "min_indoor"},
     "sources": {"outdoor", "solar", "wind"},
     "window_sets": {"day", "night"},
@@ -130,6 +130,9 @@ class Config:
         self.fan_col = cols.get("fan", "Fan (sec)")
         prefs = c.get("preferences", {})
         self.open_windows_worth = float(prefs.get("open_windows_worth", 10))
+        self.discomfort_worth = float(prefs["discomfort_worth"]) if "discomfort_worth" in prefs else None
+        if self.discomfort_worth is not None and self.discomfort_worth < 0:
+            raise ValueError(f"preferences.discomfort_worth is HVAC minutes, 0 or more: {self.discomfort_worth:g}")
         self.aligned_within = float(prefs.get("aligned_within", 30))
         self.open_range_margin = float(prefs.get("open_range_margin", 2))
         if self.open_range_margin < 0:

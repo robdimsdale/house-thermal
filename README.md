@@ -219,6 +219,15 @@ the house out of the setpoints the thermostat would hold with them closed,
 fine, but letting the house warm past `night_cool` on a warm evening isn't), and among plans within `open_windows_worth` HVAC minutes of the
 cheapest, open longest.
 
+With `discomfort_worth` set, `predict.py` also weighs turning the thermostat
+off (overnight, by day, or throughout) and letting the closed house drift:
+on a cold night where heat would hold `night_heat`, or a warm afternoon where
+closing early keeps the house cooler without the AC. Plans are then compared
+on HVAC minutes plus `discomfort_worth` per °F²·hour outside the setpoints,
+and the HVAC minutes include three hours after the plan with the thermostat
+back on, so letting the house cool overnight pays for the morning's heat.
+`hindsight.py` still replays with the thermostat holding the setpoints.
+
 `hindsight.py` replays each day with the setpoints in your config
 (`[setpoints]` and `day_start`..`day_end`), not the ones your thermostat's
 comfort-setting schedule actually used. On days your schedule differed, e.g. a

@@ -120,6 +120,14 @@ aligned_within = 15
 # extrapolating, rather than rule the plan out. By day they close at the
 # range's edge. 0 keeps them strictly within it.
 open_range_margin = 2
+# How many HVAC minutes you'd spend to keep the house within the setpoints for
+# the time of day, per °F²·hour outside them: an hour 1°F out, or 15 minutes
+# 2°F out. Set, plans may also turn the thermostat off (overnight, by day, or
+# throughout) and let the closed house drift, when that's worth less than the
+# HVAC it saves; past [comfort] min_indoor or max_indoor rules that out.
+# Unset, the thermostat always holds the setpoints while the windows are
+# closed.
+# discomfort_worth = 5
 
 [comfort]
 # For predict.py --sweep, which weighs closing the windows earlier or later.
@@ -129,7 +137,8 @@ open_range_margin = 2
 # and 8°F above day_cool.
 # bands = [64, 66, 68, 75, 77, 80, 83]
 # Too warm, or too cool, for any length of time: closing times that take the
-# house past either are left out of the shortlist (still shown with --sweep all).
+# house past either are left out of the shortlist (still shown with --sweep all),
+# and so are plans that have the thermostat off (discomfort_worth).
 # max_indoor = 82
 # min_indoor = 62
 

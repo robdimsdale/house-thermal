@@ -37,7 +37,9 @@ the thermostat holds the setpoints while the windows are closed, the windows
 are open only while that's harmless, nobody opens or closes them between
 bedtime and day_start, and among plans within open_windows_worth HVAC minutes
 of the cheapest, the longest open wins. With the windows open now, "now" is a
-plan too. Evenings need a model fitted to some windows-open nights
+plan too. With discomfort_worth set, a plan may also have the
+thermostat off (plans.py), and the headline says when; the HVAC column says
+"off" where it is. Evenings need a model fitted to some windows-open nights
 (the windows file, or off_means_open_at_night_from or overrides in config.toml).
 
 Tomorrow is less certain than today: the forecast's overnight and morning
@@ -278,25 +280,39 @@ def plan_day(model, forecast, start, end, indoor, windows, humidity, title, now,
         return None
     steps = interpolate(forecast, start, end)
 
-    results = plans.search(model, steps, indoor, humidity, open_now=windows == "open", mass=mass)
-    best_plan = plans.best(results)
-    hvac, closed_early = results[best_plan]
+    tail_end = min(end + timedelta(minutes=5 * plans.TAIL), forecast[-1][0])
+    tail = interpolate(forecast, end, tail_end) if tail_end > end else []
+    by_off = plans.search_all(model, steps, indoor, humidity, open_now=windows == "open", mass=mass, tail=tail)
+    off, best_plan = plans.best_of(by_off)
+    results = by_off[off]
+    hvac, closed_early, discomfort, after = results[best_plan]
     trace = []
-    plans.simulate(model, steps, indoor, plans.wants(best_plan), humidity, trace=trace, mass=mass)
+    plans.simulate(model, steps, indoor, plans.wants(best_plan), humidity, trace=trace, mass=mass, off=off)
 
     def when(k):
         dt = start + timedelta(minutes=5 * k)
         return clock(dt.time()) + ("" if dt.date() == start.date() else f" {dt:%a}")
 
-    print(f"\n{title}: {headline(best_plan, closed_early, windows, len(steps), when, now)}")
+    print(f"\n{title}: {headline(best_plan, closed_early, windows, len(steps), when, now)}"
+          + thermostat_off(steps, trace, off))
     if windows == "open" and not thermal.covers(model, "open", start):
         print("(The model has had no windows-open nights to fit, so it doesn't keep them open overnight. "
               "Record some in the windows file, set off_means_open_at_night_from, or record some as "
               "[[overrides]] with windows = \"open\", "
               "and rerun model.py.)")
-    shut = results[plans.SHUT][0]
+    shut = by_off[None][plans.SHUT][0]
     print(f"HVAC {hvac / 60:.0f} min from {'now' if now else clock(start.time())} to {clock(end.time())} {end:%a}"
-          + (f" (keeping the windows closed: {shut / 60:.0f} min)." if best_plan != plans.SHUT else "."))
+          + (f" (keeping the windows closed: {shut / 60:.0f} min)."
+             if best_plan != plans.SHUT or off is not None else "."))
+    if off is not None:
+        held = by_off[None][plans.best(by_off[None])]
+        drift = [s[0] for s in trace if not s[5]]
+        hours = len(tail) * 5 / 60
+        print(f"With the thermostat off, the house goes {min(drift):.1f}–{max(drift):.1f}°F: "
+              f"{discomfort:.1f}°F²·hours outside the setpoints, worth {discomfort * CONFIG.discomfort_worth:.0f} "
+              f"min of HVAC (discomfort_worth). With {hours:.0f} hours more to bring the house back, "
+              f"{(hvac + after) / 60:.0f} min of HVAC, against {(held[0] + held[3]) / 60:.0f} min for the best plan "
+              f"holding the setpoints.")
 
     table(steps, trace, when, lambda k, t, o, dt, is_open: reason(
         model, steps, trace, k, t, o, dt, is_open, results, best_plan, closed_early, when, humidity, now),
@@ -402,7 +418,7 @@ def try_stretch(model, steps, indoor, humidity, stretch, spec, shut, planned, wh
     them closed and against the plan, how warm or cool the house gets, and the
     hourly table."""
     trace = []
-    hvac, _ = plans.simulate(model, steps, indoor, plans.wants((stretch, None)), humidity,
+    hvac, *_ = plans.simulate(model, steps, indoor, plans.wants((stretch, None)), humidity,
                              rules=False, trace=trace, mass=mass)
     a, b = stretch
     lo, hi = CONFIG.day_heat, CONFIG.day_cool
@@ -463,7 +479,7 @@ def sweep_outcome(model, steps, indoor, humidity, plan, mass):
     """(HVAC seconds, discomfort, minutes in each band, coolest, warmest) with
     the windows following plan, whatever it does to the house."""
     trace = []
-    total, _ = plans.simulate(model, steps, indoor, plans.wants(plan), humidity, rules=False, trace=trace,
+    total, *_ = plans.simulate(model, steps, indoor, plans.wants(plan), humidity, rules=False, trace=trace,
                               mass=mass)
     temps = [s[0] for s in trace[:len(steps)]]
     lo, hi = CONFIG.day_heat, CONFIG.day_cool
@@ -518,9 +534,12 @@ def sweep_table(rows, show_all, keep=()):
 
 def runtime(steps, heat, cool):
     """The heating and cooling over some traced steps, e.g. '35 min AC',
-    '0 min', or '' if the windows are open throughout."""
+    '0 min', 'off' if the thermostat is off whenever the windows are closed,
+    or '' if the windows are open throughout."""
     if all(s[1] for s in steps):
         return ""
+    if not (heat or cool) and all(s[1] or not s[5] for s in steps):
+        return "off"
     parts = [f"{sec / 60:.0f} min {mode}" for sec, mode in ((heat, "heat"), (cool, "AC")) if sec]
     return ", ".join(parts) or "0 min"
 
@@ -560,7 +579,7 @@ def reason(model, steps, trace, k, t, o, dt, is_open, results, plan, closed_earl
     alt = (f"opening at {when(later[0][0])}" if later else "keeping them closed" if n == 0
            else f"the plan's {'stretch' if n == 1 else f'{n} stretches'}")
     opening = "opening now" if k == 0 and now else f"opening at {when(k)}"
-    costs = [hvac for p, (hvac, _) in results.items() if any(s is not None and s[0] == k for s in p)]
+    costs = [plans.cost(o) for p, o in results.items() if any(s is not None and s[0] == k for s in p)]
     limit = open_limit(model, steps, trace, k, humidity)
     stuck = f"; left open, at {when(limit[0])} {limit[2]}" if limit and limit[1] else ""
     # Opened then, why they'd close sooner than the plan's, by day.
@@ -572,12 +591,13 @@ def reason(model, steps, trace, k, t, o, dt, is_open, results, plan, closed_earl
         return f"closed: {alt} costs less{stuck}"
     if min(costs) == math.inf:
         return f"closed: {opening} can't last the night{stuck}"
-    extra = (min(costs) - results[plan][0]) / 60
+    extra = (min(costs) - plans.cost(results[plan])) / 60
+    hvac = "HVAC" if CONFIG.discomfort_worth is None else "HVAC, counting discomfort,"
     if extra >= 0.5:
-        return f"closed: {opening} costs {extra:.0f} min more HVAC than {alt}{stuck}"
+        return f"closed: {opening} costs {extra:.0f} min more {hvac} than {alt}{stuck}"
     if extra > -0.5:
         return f"closed: {opening} is no cheaper than {alt}, which has them open longer{sooner}"
-    return (f"closed: {opening} saves {-extra:.0f} min of HVAC, but {alt} has them open longer "
+    return (f"closed: {opening} saves {-extra:.0f} min of {hvac.rstrip(',')}, but {alt} has them open longer "
             f"(open_windows_worth){sooner}")
 
 
@@ -607,6 +627,14 @@ def open_limit(model, steps, trace, k, humidity):
             return j, stuck, cause
         t, m = nxt, thermal.mass_step(m, t)
     return None
+
+
+def thermostat_off(steps, trace, off):
+    """When the plan has the thermostat off, e.g. ' Thermostat off 6pm–5:45am.',
+    or '' if never."""
+    if off is None:
+        return ""
+    return f" Thermostat off {plans.spans([not s[5] for s in trace[:len(steps)]], steps[0]['dt'])}."
 
 
 def headline(plan, closed_early, windows, n, when, now=True):
