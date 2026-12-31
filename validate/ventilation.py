@@ -43,7 +43,7 @@ import numpy as np
 
 import thermal
 import weather
-from common import CONFIG, load_rows, load_window_shares, window_names
+from common import CONFIG, load_rows, window_names
 
 HORIZONS = (12, 36, 72)  # 5-minute steps: 1, 3 and 6 hours
 VARIANTS = {
@@ -129,8 +129,6 @@ def main():
         raise SystemExit(f"no weather source {wind} for wind direction; there are {', '.join(sorted(sources))}")
     weather.attach(rows, {wind: sources[wind]})
 
-    shares = load_window_shares()
-
     full = thermal.fit(rows, thermal.default_form())
     if "vent" not in full:
         raise SystemExit(f"fewer than {thermal.VENT_MIN} recorded windows-open intervals: too few to compare")
@@ -140,10 +138,10 @@ def main():
     mass = thermal.masses(rows)
 
     rec = [i for i, r in enumerate(rows)
-           if r["window"] == "open" and r["open_windows"] is not None and r["dt"] in shares]
+           if r["window"] == "open" and r["window_shares"] is not None]
     for i in rec:
         w = rows[i].pop("weather")[wind]
-        rows[i]["geo"] = geometry(shares[rows[i]["dt"]], w.get("u"), w.get("v"), where)
+        rows[i]["geo"] = geometry(rows[i]["window_shares"], w.get("u"), w.get("v"), where)
     recorded = set(rec)
     step = lambda i: i + 1 in recorded and 250 <= (rows[i + 1]["dt"] - rows[i]["dt"]).total_seconds() <= 350  # noqa: E731
 

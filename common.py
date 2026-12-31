@@ -57,7 +57,8 @@ def unknown_settings(c):
 
 class Override:
     """A stretch where you say what the house was doing, over what the report
-    implies: [start, end), and windows ("open" or "closed"), hvac ("off"),
+    implies: [start, end), and windows ("open", "closed", or a list of the
+    windows that were open, by their names in the windows file), hvac ("off"),
     data ("bad": the report's readings are wrong, and the rows are left out)
     and/or doors ({room: "open" or "closed"}, over [doors]' schedule), None
     (or {}) where it doesn't say. start and end are dates or local times; a date
@@ -74,11 +75,16 @@ class Override:
         if self.end <= self.start:
             raise ValueError(f"an override ends before it starts: {t}")
         self.windows = t.get("windows")
+        self.named = None  # the windows it says were open, if it names them
+        if isinstance(self.windows, list):
+            if not self.windows or not all(isinstance(w, str) for w in self.windows):
+                raise ValueError(f'an override\'s windows, as a list, names the windows open ("closed" for none): {t}')
+            self.windows, self.named = "open", frozenset(self.windows)
         self.hvac = t.get("hvac")
         self.data = t.get("data")
         self.doors = t.get("doors", {})
         if self.windows not in (None, "open", "closed"):
-            raise ValueError(f'an override\'s windows is "open" or "closed": {t}')
+            raise ValueError(f'an override\'s windows is "open", "closed" or a list of windows: {t}')
         if self.hvac not in (None, "off"):
             raise ValueError(f'an override\'s hvac is "off": {t}')
         if self.data not in (None, "bad"):
@@ -291,36 +297,42 @@ OPEN_SHARE = 0.5  # a 5-minute row is open if any window was for at least this s
 
 
 def load_windows(path=None):
-    """{local time: ('open' or 'closed', windows open)} for each 5-minute row
-    the windows file (config windows) records, {} if there's no file. It's
-    a CSV, e.g. exported from Home Assistant's window toggles: time (unix seconds, the
-    row's start) and windows_open, the share of the row any window was open,
-    then the same for each window. Windows open is the sum of those shares:
-    how many windows were open, on average over the row. Rows with
-    windows_open empty are left out."""
-    path = Path(path or CONFIG.windows)
-    if not path.exists():
-        return {}
-    out = {}
-    with open(path, newline="") as f:
-        for r in csv.DictReader(f):
-            if not r["windows_open"]:
-                continue
-            n = sum(float(v or 0) for k, v in r.items() if k not in ("time", "windows_open"))
-            out[datetime.fromtimestamp(int(r["time"]))] = ("open" if float(r["windows_open"]) >= OPEN_SHARE else "closed", n)
-    return out
-
-
-def load_window_shares(path=None):
-    """{local time: {window: share of the row it was open}} for each row the
-    windows file records, as load_windows reads it; {} if there's no file."""
+    """{local time: ('open' or 'closed', {window: share of the row it was
+    open})} for each 5-minute row the windows file (config windows) records,
+    {} if there's no file. It's a CSV, e.g. exported from Home Assistant's
+    window toggles: time (unix seconds, the row's start) and windows_open, the
+    share of the row any window was open, then the same for each window. Rows
+    with windows_open empty are left out."""
     path = Path(path or CONFIG.windows)
     if not path.exists():
         return {}
     names = window_names(path)
     with open(path, newline="") as f:
-        return {datetime.fromtimestamp(int(r["time"])): {n: float(r[n] or 0) for n in names}
+        return {datetime.fromtimestamp(int(r["time"])):
+                ("open" if float(r["windows_open"]) >= OPEN_SHARE else "closed", {n: float(r[n] or 0) for n in names})
                 for r in csv.DictReader(f) if r["windows_open"]}
+
+
+def window_shares(dt, recorded, override=None, named=None):
+    """{window: share of the row it was open} at dt, or None where nothing
+    says which were: the windows file's (recorded, load_windows' entry for dt,
+    or None), unless an override (overridden) says otherwise. One naming the
+    windows open (named) has those open and the rest closed. "open" keeps the
+    file's windows if it has the row open too; if it has it closed, nobody
+    recorded which were open, so it's the window set for the time of day
+    (planned_names). Where the file doesn't have the row, that says too little
+    to count them. "closed" has none open."""
+    if named is not None:
+        return {n: float(n in named) for n in window_names()}
+    if recorded is None:
+        return None
+    state, shares = recorded
+    if override == "closed":
+        return dict.fromkeys(shares, 0.0)
+    if override == "open" and state == "closed":
+        usual = planned_names(dt)
+        return {n: float(n in usual) for n in shares}
+    return shares
 
 
 @functools.cache
@@ -334,39 +346,68 @@ def window_names(path=None):
 
 
 @functools.cache
-def window_set(which):
-    """How many windows window_sets' "day" or "night" set opens: "all" is every
+def window_set_names(which):
+    """The windows window_sets' "day" or "night" set opens: "all" is every
     window the windows file records. None without a windows file."""
     names = window_names()
     if not names:
         return None
     v = CONFIG.day_windows if which == "day" else CONFIG.night_windows
     if v == "all":
-        return len(names)
-    unknown = set(v) - set(names)
+        return names
+    check_windows(v, f"window_sets.{which}")
+    return v
+
+
+def check_windows(windows, where):
+    """Exit if any of the windows, from the config at where, isn't one the
+    windows file records."""
+    names = window_names()
+    if not names:
+        sys.exit(f"config.toml {where} names windows, but there's no windows file ({CONFIG.windows.name}) with them")
+    unknown = set(windows) - set(names)
     if unknown:
-        sys.exit(f"config.toml window_sets.{which}: {', '.join(sorted(unknown))} isn't in {CONFIG.windows.name}; "
+        sys.exit(f"config.toml {where}: {', '.join(sorted(unknown))} isn't in {CONFIG.windows.name}; "
                  f"it has {', '.join(names)}")
-    return len(v)
+
+
+def window_set(which):
+    """How many windows window_sets' "day" or "night" set opens. None without
+    a windows file."""
+    names = window_set_names(which)
+    return None if names is None else len(names)
+
+
+def planned_set(dt):
+    """Which window set a plan has open at dt when it has the windows open:
+    the night set from bedtime to day_start, when nobody opens or closes them,
+    otherwise the day set."""
+    return "day" if can_change(dt) else "night"
 
 
 def planned_windows(dt):
-    """How many windows a plan has open at dt when it has them open: the
-    night set from bedtime to day_start, when nobody opens or closes them,
-    otherwise the day set (window_set)."""
-    return window_set("day" if can_change(dt) else "night")
+    """How many windows are in the set for dt (planned_set)."""
+    return window_set(planned_set(dt))
+
+
+def planned_names(dt):
+    """The windows in the set for dt (planned_set)."""
+    return window_set_names(planned_set(dt))
 
 
 # ── Overrides ────────────────────────────────────────────────────────────────
 
 def overridden(dt):
-    """(windows, hvac) the overrides covering dt say, each None if none does."""
-    windows = hvac = None
+    """(windows, hvac, named) the overrides covering dt say, each None if none
+    does: windows "open" or "closed", and named the windows open, if the last
+    override to say anything of the windows names them."""
+    windows = hvac = named = None
     for o in CONFIG.overrides:
         if o.covers(dt):
-            windows = o.windows or windows
+            if o.windows:
+                windows, named = o.windows, o.named
             hvac = o.hvac or hvac
-    return windows, hvac
+    return windows, hvac, named
 
 
 def door_closed(room, dt):
@@ -435,8 +476,10 @@ def load_rows(path=None, sources=True):
     indoor (Current Temp plus DM Offset), dm_offset, rooms (room_temps),
     thermostat_temp (the thermostat's own sensor), outdoor
     (or the [sources] outdoor's), solar, wind (add_weather), heat_sec, cool_sec, fan_sec, humidity, the set temps and
-    system columns, window (window_state), open_windows (load_windows' windows
-    open, or None where the file doesn't say), windows_override, hvac_off and overridden. Where an
+    system columns, window (window_state), window_shares (each window's
+    share of the row open, window_shares()'s, or None where nothing says),
+    open_windows (their sum: how many windows were open, on average over the
+    row, or None), windows_override, hvac_off and overridden. Where an
     override says hvac "off" the runtimes are 0: the thermostat reported them,
     but nothing ran. windows_override is what an override says of the windows
     ("open", "closed" or None), and overridden is whether an override covers
@@ -449,6 +492,9 @@ def load_rows(path=None, sources=True):
     while the HVAC ran (the model has no HVAC with the windows open), are
     counted in a warning."""
     rows = []
+    for o in CONFIG.overrides:
+        if o.named:
+            check_windows(o.named, f"override from {o.start:%Y-%m-%d %H:%M}")
     recorded = load_windows()
     since = min(recorded, default=None)
     unrecorded, ran_open = [], []
@@ -463,9 +509,11 @@ def load_rows(path=None, sources=True):
         dm_offset = num(raw.get("DM Offset")) or 0.0
         indoor = shown + dm_offset
         system_setting = raw.get("System Setting", "").strip()
-        windows, hvac = overridden(dt)
+        windows, hvac, named = overridden(dt)
         off = hvac == "off"
-        rec, n_open = recorded.get(dt, (None, None))
+        entry = recorded.get(dt)
+        rec = entry[0] if entry else None
+        shares = window_shares(dt, entry, windows, named)
         window = window_state(dt, system_setting, windows, rec)
         if since is not None and dt >= since and windows is None:
             if rec is None:
@@ -491,7 +539,8 @@ def load_rows(path=None, sources=True):
             "system_mode": raw.get("System Mode", "").strip(),
             "program_mode": raw.get("Program Mode", "").strip(),
             "window": window,
-            "open_windows": n_open,
+            "window_shares": shares,
+            "open_windows": None if shares is None else sum(shares.values()),
             "windows_override": windows,
             "hvac_off": off,
             "overridden": windows is not None or off,

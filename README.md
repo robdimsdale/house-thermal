@@ -108,7 +108,12 @@ windows are taken as closed (i.e. the windows are assumed closed overnight).
 
 Where that's wrong, or the report is, say what the house was doing in
 `[[overrides]]`: a start and end (dates, or times), and `windows = "open"` or
-`"closed"`, `hvac = "off"`, `data = "bad"`, or more than one. An override
+`"closed"`, `hvac = "off"`, `data = "bad"`, or more than one. `windows` can
+also list the windows that were open, by their names in the windows file, the
+rest being closed: `windows = ["kitchen_sink", "upstairs_bathroom"]`. Use that
+where the file has the wrong ones, since the model counts them. Plain `"open"`
+keeps the windows the file has open; where it has none open, it takes the
+`[window_sets]` set for the time of day. An override
 beats the windows file, the System Setting and the overnight default. Use `windows = "closed"` for days away with the
 system off. Use `hvac = "off"` when the HVAC breaks while the thermostat keeps
 calling for it (a dead blower, say): the report still shows it running, and the
@@ -117,8 +122,8 @@ is fitted, not counted as the AC or furnace losing. A long stretch of that, with
 the windows closed, is data the model rarely gets. Use `data = "bad"` where the
 report's readings themselves are wrong, e.g. the thermostat lost power and
 repeated its last readings until it came back: those rows are left out.
-`hindsight.py` leaves out days an override covers, unless it says only
-`windows = "open"`.
+`hindsight.py` leaves out days an override covers, unless it says only that
+windows were open.
 
 Interior doors are taken as open, except those `[doors]` gives daily closed
 hours (`"Bedroom" = "21:00-06:30"`). An override's `doors = { "Office" =
