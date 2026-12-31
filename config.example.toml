@@ -149,13 +149,18 @@ open_range_margin = 2
 #   windows = "open" or "closed", at any hour, whatever the System Setting.
 #     This is the only way to say the windows were open at night; with 6 hours
 #     or more of those, the model fits open windows at night too.
+#   windows = ["kitchen_sink", "upstairs_bathroom"]: these windows were open
+#     and the rest closed, by the names in the windows file, for a stretch it
+#     has wrong (one you opened but didn't record, say). Plain "open" keeps the
+#     windows the file has open, or where it has none open, takes the window
+#     set for the time of day ([window_sets]).
 #   hvac = "off": nothing ran although the thermostat called for it and
 #     reported the runtime (e.g. a dead blower). The model takes the runtime as
 #     0, so the house's drift is fitted, not counted as heating or cooling.
 #   data = "bad": the report's readings are wrong (e.g. the thermostat lost
 #     power and repeated its last ones), so those rows are left out.
 # hindsight.py leaves out days an override covers, unless it says only
-# windows = "open" (at night, if the model covers that). The model has no heating or
+# which windows were open, or "open" (at night, if the model covers that). The model has no heating or
 # cooling with the windows open, so don't say windows = "open" while it ran.
 [[overrides]]
 start = "2024-07-01"
@@ -167,6 +172,11 @@ windows = "closed"  # away, system off
 # end = "2024-08-16 12:00"
 # windows = "open"  # blower motor failed; windows open day and night
 # hvac = "off"
+
+# [[overrides]]
+# start = "2024-08-20 12:30"
+# end = "2024-08-20 17:15"
+# windows = ["kitchen_sink", "upstairs_bathroom"]  # not marked open until 5:15pm
 
 # [[overrides]]
 # start = "2024-09-02"

@@ -132,7 +132,7 @@ from numpy.linalg import lstsq
 
 import thermal
 import weather
-from common import CONFIG, door_closed, is_daytime, load_rows, load_window_shares
+from common import CONFIG, door_closed, is_daytime, load_rows, window_names
 from validate.horizon import HORIZONS, drifting, simulate
 
 GROUPS = ("open", "closed", "closed, drifting", "evening", "evening, open", "night, open")
@@ -348,14 +348,14 @@ def floor_weights(house):
     return out
 
 
-def house_rows(rows, variants, house, shares=None):
+def house_rows(rows, variants, house):
     """Rows with every sensor present and every variant's inputs, each with T
     (the sensors' temperatures as an array, in house.names order), F (the
     floors' averages), T1 (the sensors' average, as a one-element array), each
     again with the thermostat's reading (indoor) appended (TR, FR, T1R), house
     (the sensors' average), dew_in (the indoor dew point), win_floor (the
-    windows open on each floor, from shares, load_window_shares's; None where
-    it doesn't record the row) and door_closed (whether each sensor's door
+    windows open on each floor, from the row's window_shares; None where it
+    has none) and door_closed (whether each sensor's door
     was closed, door_closed's)."""
     needs = set().union(*(v.needs() for v in variants))
     weights = floor_weights(house)
@@ -368,7 +368,7 @@ def house_rows(rows, variants, house, shares=None):
         T = np.array(t)
         own = r["thermostat_temp"] if r["thermostat_temp"] is not None else r["indoor"]
         temps = {"T": T, "F": house.floor_temps(T), "T1": np.array([T.mean()])}
-        sh = (shares or {}).get(r["dt"])
+        sh = r["window_shares"]
         win_floor = sum((x * weights.get(w, even) for w, x in sh.items()), np.zeros(len(house.floors))) if sh else None
         out.append({**r, **temps, **{k + "R": np.append(v, r["indoor"]) for k, v in temps.items()},
                     "house": float(T.mean()), "dew_in": weather.dewpoint_f(own, r["humidity"]),
@@ -686,13 +686,12 @@ def main():
                              f"there are {', '.join(sorted(sources))}")
         weather.attach(rows, {s: sources[s] for s in used})
     add_lags(rows, variants)
-    shares = load_window_shares()
-    if not shares and (args.recorded or any(v.vent for v in variants)):
+    if not window_names() and (args.recorded or any(v.vent for v in variants)):
         raise SystemExit(f"no windows file ({CONFIG.windows.name}): nothing records which windows were open")
     if set(args.room) - set(house.names):
         raise SystemExit(f"--room: no sensor {', '.join(sorted(set(args.room) - set(house.names)))}; "
                          f"there are {', '.join(house.names)}")
-    rows = house_rows(rows, variants, house, shares)
+    rows = house_rows(rows, variants, house)
     if not rows:
         raise SystemExit(f"no rows with all {len(house.names)} sensors ({', '.join(house.names)}) and every "
                          f"variant's inputs; name the sensors to use in config.toml [sensors]")
@@ -710,7 +709,7 @@ def main():
     run = thermal.runs(rows)
     H = HORIZONS[-1]
     if args.recorded:
-        days = sorted({r["dt"].date() for r in rows if r["dt"] in shares})
+        days = sorted({r["dt"].date() for r in rows if r["window_shares"] is not None})
         fold_index = {d: k for k, d in enumerate(days)}
         fold_of = lambda r: fold_index.get(r["dt"].date(), -1)  # noqa: E731
         folds = len(days)
